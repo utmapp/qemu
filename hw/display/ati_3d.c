@@ -1046,7 +1046,14 @@ static void decode_texture(ATIVGAState *s, int u, ATITexUnit *tu)
         if (fmt & (1u << 7)) {
             pitch = (R(s, PP_TEX_PITCH_0 + u * PP_TEX_NPOT_STRIDE) & 0x3fe0) + 32;
         } else {
-            pitch = ROUND_UP(lw * bpp, 32);
+            /*
+             * Rows of 16-byte multiples, as Mac OS 9's ATI driver lays out
+             * its mipmaps (a 64x64 32-bit chain uploads 4x4 at +0x5500 with
+             * a 16-byte pitch, 2x2 at +0x5540, 1x1 at +0x5560).  Rounding
+             * to 32 read the three smallest levels from the wrong place:
+             * black squares in the distance in GLQuake.
+             */
+            pitch = ROUND_UP(lw * bpp, 16);
         }
         tu->level_offs[l] = pos;
         tu->level_w[l] = lw;
