@@ -2074,6 +2074,14 @@ static void ati_vga_reset(DeviceState *dev)
     /* reset vga */
     vga_common_reset(&s->vga);
     s->mode = VGA_MODE;
+    /*
+     * The DAC is back to its power-on palette, which is not a gamma ramp:
+     * after a restart (Mac OS's Restart, a bomb) the last session's
+     * lut_loaded made the firmware's and the Happy Mac's colours go
+     * through that palette.
+     */
+    s->lut_loaded = false;
+    s->lut_applied = false;
 
     s->host_data.active = false;
     s->host_data.next = 0;
