@@ -331,7 +331,16 @@ static void setup_2d_blt_ctx(const ATIVGAState *s, ATI2DCtx *ctx)
 
     ctx->wmask_en = !(gmc & BIT(30)) && s->regs.dp_write_mask != 0xffffffff;
     ctx->wmask = vram_color(ctx, s->regs.dp_write_mask);
-    ctx->cmp_en = ati_is_radeon(s) && !(gmc & BIT(28)) && (cmp & 0x707);
+    /*
+     * GMC_CLR_CMP_CNTL_DIS turns colour keying (modes 0-2) off.  Mac OS 9's
+     * ATI driver leaves it set in its usual DP_GUI_MASTER_CNTL while it
+     * selects text with HILITE, loading CLR_CMP_CNTL just before the fill
+     * and clearing it right after; on a real Radeon that selection shows
+     * its text, so HILITE does not depend on that bit.
+     */
+    ctx->cmp_en = ati_is_radeon(s) &&
+                  (((cmp >> 24) & 3) == ATI_CMP_HILITE ||
+                   (!(gmc & BIT(28)) && (cmp & 0x707)));
     ctx->cmp_mode = (cmp >> 24) & 3;
     ctx->cmp_fcn_src = cmp & 7;
     ctx->cmp_fcn_dst = (cmp >> 8) & 7;
