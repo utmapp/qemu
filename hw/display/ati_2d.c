@@ -75,10 +75,34 @@ typedef struct ATI2DCtx {
     bool wmask_en;
     uint32_t wmask;
     bool cmp_en;
-    int cmp_fcn;
-    bool cmp_src;
-    uint32_t cmp_clr, cmp_mask;
+    int cmp_mode;               /* CLR_CMP_CNTL.CLR_CMP_SRC, see ati_cmp_* */
+    int cmp_fcn_src, cmp_fcn_dst;
+    uint32_t cmp_clr_src, cmp_clr_dst, cmp_mask;
 } ATI2DCtx;
+
+/*
+ * CLR_CMP_CNTL.CLR_CMP_SRC (bits 25:24), RAGE 128 PRO Register Reference
+ * Guide 3.30: which pixel the colour compare tests.  3 is listed there as
+ * HILITE (reserved): QuickDraw's highlight, which Mac OS 9's ATI driver
+ * uses to select text (Finder icon names, edit fields).
+ */
+enum {
+    ATI_CMP_DST = 0,
+    ATI_CMP_SRC = 1,
+    ATI_CMP_SRC_AND_DST = 2,
+    ATI_CMP_HILITE = 3,
+};
+
+/* CLR_CMP_FCN_*: true = the pixel is not drawn */
+static inline bool ati_cmp_hit(int fcn, uint32_t v, uint32_t ref)
+{
+    switch (fcn) {
+    case 1: return true;            /* CMP_TRUE: never draw */
+    case 4: return v == ref;        /* CMP_EQ_COLOR */
+    case 5: return v != ref;        /* CMP_NEQ_COLOR */
+    default: return false;          /* CMP_FALSE, reserved */
+    }
+}
 
 static int ati_bpp_from_datatype(const ATIVGAState *s)
 {
@@ -308,10 +332,11 @@ static void setup_2d_blt_ctx(const ATIVGAState *s, ATI2DCtx *ctx)
     ctx->wmask_en = !(gmc & BIT(30)) && s->regs.dp_write_mask != 0xffffffff;
     ctx->wmask = vram_color(ctx, s->regs.dp_write_mask);
     ctx->cmp_en = ati_is_radeon(s) && !(gmc & BIT(28)) && (cmp & 0x707);
-    ctx->cmp_src = cmp & BIT(24);
-    ctx->cmp_fcn = ctx->cmp_src ? (cmp & 7) : ((cmp >> 8) & 7);
-    ctx->cmp_clr = vram_color(ctx, s->regfile[(ctx->cmp_src ? CLR_CMP_CLR_SRC
-                                               : CLR_CMP_CLR_DST) / 4]);
+    ctx->cmp_mode = (cmp >> 24) & 3;
+    ctx->cmp_fcn_src = cmp & 7;
+    ctx->cmp_fcn_dst = (cmp >> 8) & 7;
+    ctx->cmp_clr_src = vram_color(ctx, s->regfile[CLR_CMP_CLR_SRC / 4]);
+    ctx->cmp_clr_dst = vram_color(ctx, s->regfile[CLR_CMP_CLR_DST / 4]);
     ctx->cmp_mask = vram_color(ctx, s->regfile[CLR_CMP_MASK / 4]);
 }
 
@@ -374,8 +399,8 @@ static void ati_2d_generic(ATI2DCtx *c, const QemuRect *vis, int sx, int sy,
         uint8_t *d = c->vram + c->dst_offset + (vis->y + y) * c->dst_stride +
                      vis->x * bypp;
         for (int x = 0; x < vis->width; x++, d += bypp) {
-            uint32_t S = 0, P = 0, D = ld_px(d, bypp), res;
-            bool skip = false;
+            uint32_t S = 0, P = 0, D = ld_px(d, bypp), res, hilite = 0;
+            bool skip = false, is_hilite = false;
 
             if (use_s) {
                 switch (c->src_kind) {
@@ -418,21 +443,33 @@ static void ati_2d_generic(ATI2DCtx *c, const QemuRect *vis, int sx, int sy,
                 }
             }
             if (c->cmp_en) {
-                uint32_t v = (c->cmp_src ? S : D) & c->cmp_mask;
-                uint32_t ref = c->cmp_clr & c->cmp_mask;
-                bool hit;
-                switch (c->cmp_fcn) {
-                case 0: hit = false; break;
-                case 1: hit = true; break;
-                case 4: hit = v == ref; break;
-                case 5: hit = v != ref; break;
-                default: hit = false; break;
+                uint32_t m = c->cmp_mask;
+
+                if (c->cmp_mode == ATI_CMP_HILITE) {
+                    /*
+                     * QuickDraw hilite: the background colour (CLR_DST)
+                     * and the highlight colour (CLR_SRC) trade places;
+                     * every other pixel, the text, stays as it is.
+                     */
+                    if ((D & m) == (c->cmp_clr_dst & m)) {
+                        hilite = c->cmp_clr_src;
+                    } else if ((D & m) == (c->cmp_clr_src & m)) {
+                        hilite = c->cmp_clr_dst;
+                    } else {
+                        continue;
+                    }
+                    is_hilite = true;
                 }
-                if (hit) {
-                    continue;       /* comparison true: pixel not written */
+                if (!is_hilite && c->cmp_mode != ATI_CMP_DST &&
+                    ati_cmp_hit(c->cmp_fcn_src, S & m, c->cmp_clr_src & m)) {
+                    continue;
+                }
+                if (!is_hilite && c->cmp_mode != ATI_CMP_SRC &&
+                    ati_cmp_hit(c->cmp_fcn_dst, D & m, c->cmp_clr_dst & m)) {
+                    continue;
                 }
             }
-            res = rop3(rop, P, S, D);
+            res = is_hilite ? hilite : rop3(rop, P, S, D);
             if (c->wmask_en) {
                 res = (res & c->wmask) | (D & ~c->wmask);
             }
