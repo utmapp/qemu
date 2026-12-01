@@ -24,6 +24,8 @@
  */
 
 #include "qemu/osdep.h"
+#include "system/system.h"
+#include "hw/nvram/fw_cfg.h"
 #include "ati_int.h"
 #include "ati_regs.h"
 #include "vga-access.h"
@@ -1810,6 +1812,70 @@ static void ati_edid_cvt_rb(uint8_t *d, unsigned w, unsigned h)
     d[17] = 0x1a;       /* separate sync, +hsync, -vsync */
 }
 
+/*
+ * Mac OS 9's ATI driver (ATI ROM Xtender, Radeon NDRV) opens in the mode its
+ * "ATYA" property names: the preferred configuration it saves when a mode
+ * is chosen (cscSavePreferredConfiguration), which a Mac keeps across
+ * starts.  Without it the driver opens in its own default, the last of
+ * the EDID's established timings in its table (1152x870 here), and Mac OS
+ * 9 changed size twice during every boot: from the firmware's mode to
+ * that default, then to the user's.  OpenBIOS publishes this record (fw_cfg
+ * etc/ati/ATYA) so the driver keeps the firmware's mode, the -g size, until
+ * Mac OS restores the user's, as it does with QEMU's VGA driver.
+ *
+ * Layout, from the driver's code (save at 0x66d4, open at 0xc00-0xe70,
+ * detailed timing restore at 0x3794):
+ *   0  u16  display mode ID: 0x73, the first programmable (detailed) slot
+ *   4  u16  depth mode: 128 = 8, 129 = 16, 130 = 32 bits per pixel
+ *   7  u8   checksum of the monitor's EDID (byte 127): a record saved for
+ *           another monitor is ignored
+ *   8  u16  pixel clock, 10 kHz units
+ *  10  u16  h active, h total, h sync offset, h sync width,
+ *  18       v active, v total, v sync offset, v sync width
+ *  30  u8   refresh rate, Hz
+ *  31  u8   sync polarity: bit 0 +hsync, bit 1 +vsync
+ * The timing is the VESA CVT reduced-blanking one the EDID's detailed
+ * timings use, read back the way the driver reads a detailed timing.
+ */
+static void ati_r100_publish_boot_mode(ATIVGAState *s)
+{
+    static bool published;
+    FWCfgState *fw_cfg = fw_cfg_find();
+    uint8_t dtd[18], *atya;
+    unsigned w = graphic_width, h = graphic_height;
+    unsigned clk, ha, hb, va, vb, ht, vt;
+
+    if (published || !fw_cfg || !w || !h) {
+        return;
+    }
+    ati_edid_cvt_rb(dtd, w, h);
+    clk = dtd[0] | dtd[1] << 8;
+    ha = dtd[2] | (dtd[4] >> 4) << 8;
+    hb = dtd[3] | (dtd[4] & 15) << 8;
+    va = dtd[5] | (dtd[7] >> 4) << 8;
+    vb = dtd[6] | (dtd[7] & 15) << 8;
+    ht = ha + hb;
+    vt = va + vb;
+
+    atya = g_malloc0(32);
+    stw_be_p(atya + 0, 0x73);
+    stw_be_p(atya + 4, graphic_depth == 8 ? 128 : graphic_depth <= 16 ? 129 : 130);
+    atya[7] = s->i2cddc.edid_blob[127];
+    stw_be_p(atya + 8, clk);
+    stw_be_p(atya + 10, ha);
+    stw_be_p(atya + 12, ht);
+    stw_be_p(atya + 14, dtd[8] | ((dtd[11] >> 6) & 3) << 8);
+    stw_be_p(atya + 16, dtd[9] | ((dtd[11] >> 4) & 3) << 8);
+    stw_be_p(atya + 18, va);
+    stw_be_p(atya + 20, vt);
+    stw_be_p(atya + 22, (dtd[10] >> 4) | ((dtd[11] >> 2) & 3) << 4);
+    stw_be_p(atya + 24, (dtd[10] & 15) | (dtd[11] & 3) << 4);
+    atya[30] = ((uint64_t)clk * 100000 / vt / ht + 5) / 10;
+    atya[31] = (dtd[17] & 2 ? 1 : 0) | (dtd[17] & 4 ? 2 : 0);
+    fw_cfg_add_file(fw_cfg, "etc/ati/ATYA", atya, 32);
+    published = true;
+}
+
 static void ati_vga_realize(PCIDevice *dev, Error **errp)
 {
     ATIVGAState *s = ATI_VGA(dev);
@@ -1922,6 +1988,9 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
             sum += e[i];
         }
         e[127] = (uint8_t)(-sum);
+        if (s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QD) {
+            ati_r100_publish_boot_mode(s);
+        }
     }
     qdev_realize(DEVICE(&s->i2cddc), BUS(i2cbus), &error_abort);
 
