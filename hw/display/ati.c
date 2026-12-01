@@ -265,6 +265,7 @@ static void ati_apply_gamma_lut(ATIVGAState *s)
         dpy_gfx_update_full(vga->con);
         applied = true;
     }
+    s->lut_applied = applied;
     for (int i = 0; i < 256; i++) {
         for (int c = 0; c < 3; c++) {
             sig_lo = sig_lo * 31 + lut[c][i];
@@ -298,6 +299,16 @@ static void ati_vga_gfx_update(void *opaque)
          * 2D/3D writes do not reach it reliably (the shared 32 bpp surface
          * never needed it), and the display stayed frozen.  The frame is
          * small at these depths: redraw all of it.
+         */
+        s->vga.last_width = -1;
+    }
+    if (s->lut_applied) {
+        /*
+         * The gamma ramp is applied to the converted surface after it is
+         * drawn, so every pixel must be fresh from VRAM each frame: lines
+         * the dirty log did not redraw would take the ramp again on top of
+         * the last frame's, and a 32 bpp frame the display cannot share
+         * (big-endian on QEMU's Cocoa display) washed out to white.
          */
         s->vga.last_width = -1;
     }
