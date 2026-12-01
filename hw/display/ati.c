@@ -2075,11 +2075,20 @@ static void ati_vga_reset(DeviceState *dev)
     vga_common_reset(&s->vga);
     s->mode = VGA_MODE;
     /*
-     * The DAC is back to its power-on palette, which is not a gamma ramp:
-     * after a restart (Mac OS's Restart, a bomb) the last session's
-     * lut_loaded made the firmware's and the Happy Mac's colours go
-     * through that palette.
+     * A reset puts the card's registers back to their power-on state (zero:
+     * the device starts out zeroed and nothing presets them), as a PCI
+     * reset does on a real Radeon.  They used to keep the last session's
+     * values, so after a restart (Mac OS's Restart, a bomb) the CRTC came
+     * back in extended mode before the firmware programmed it, the
+     * firmware's palette writes counted as a gamma ramp (lut_loaded), and
+     * OpenBIOS's screen and the Happy Mac showed wrong colours.
      */
+    memset(&s->regs, 0, sizeof(s->regs));
+    memset(s->regfile, 0, sizeof(s->regfile));
+    s->scan_bpp = 0;
+    s->scan_stride = 0;
+    s->scan_w = 0;
+    s->scan_h = 0;
     s->lut_loaded = false;
     s->lut_applied = false;
 
