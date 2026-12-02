@@ -398,6 +398,21 @@ static bool ati_cursor_on_screen(ATIVGAState *s)
            (s->regs.cur_hv_pos & 0xffff) < v;
 }
 
+/*
+ * Tell the display where the unlocked cursor is and whether it shows.
+ * Drivers update the position under CUR_LOCK and may release the lock
+ * through any of the three cursor registers, so every unlock publishes.
+ */
+static void ati_cursor_publish(ATIVGAState *s)
+{
+    if (s->cursor_guest_mode || (s->regs.cur_offset & BIT(31)) ||
+        !(s->regs.crtc_gen_cntl & CRTC2_CUR_EN)) {
+        return;
+    }
+    dpy_mouse_set(s->vga.con, s->regs.cur_hv_pos >> 16,
+                  s->regs.cur_hv_pos & 0xffff, ati_cursor_on_screen(s));
+}
+
 static void ati_cursor_define(ATIVGAState *s)
 {
     uint64_t data[128];
@@ -1392,8 +1407,13 @@ static void ati_mm_write_reg(void *opaque, hwaddr addr,
         ati_reg_write_offs(&t, addr - CUR_OFFSET, data, size);
         t &= 0x87fffff0;
         if (s->regs.cur_offset != t) {
+            bool unlock = (s->regs.cur_offset & ~t) & BIT(31);
+
             s->regs.cur_offset = t;
             ati_cursor_define(s);
+            if (unlock) {
+                ati_cursor_publish(s);
+            }
         }
         break;
     }
@@ -1409,12 +1429,7 @@ static void ati_mm_write_reg(void *opaque, hwaddr addr,
             s->regs.cur_offset &= ~BIT(31);
             ati_cursor_define(s);
         }
-        if (!s->cursor_guest_mode &&
-            (s->regs.crtc_gen_cntl & CRTC2_CUR_EN) && !(t & BIT(31))) {
-            dpy_mouse_set(s->vga.con, s->regs.cur_hv_pos >> 16,
-                          s->regs.cur_hv_pos & 0xffff,
-                          ati_cursor_on_screen(s));
-        }
+        ati_cursor_publish(s);
         break;
     }
     case CUR_HORZ_VERT_OFF:
@@ -1428,6 +1443,7 @@ static void ati_mm_write_reg(void *opaque, hwaddr addr,
         } else if (s->regs.cur_offset & BIT(31)) {
             s->regs.cur_offset &= ~BIT(31);
             ati_cursor_define(s);
+            ati_cursor_publish(s);
         }
         break;
     }
