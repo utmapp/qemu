@@ -381,6 +381,23 @@ static uint32_t ati_card_word(ATIVGAState *s, const uint8_t *p)
 }
 
 /* Used by host side hardware cursor */
+/*
+ * Whether the hardware cursor shows on screen. Drivers also hide it by
+ * moving it past the visible area with the enable bit still set (the Mac OS
+ * ATI driver does this whenever Mac OS draws a software cursor, e.g. the
+ * text I-beam). A host-drawn cursor follows the host pointer, not the guest
+ * position, so it has to be told it is hidden.
+ */
+static bool ati_cursor_on_screen(ATIVGAState *s)
+{
+    uint32_t h = ((s->regs.crtc_h_total_disp >> 16) + 1) * 8;
+    uint32_t v = ((s->regs.crtc_v_total_disp >> 16) & 0xfff) + 1;
+
+    return (s->regs.crtc_gen_cntl & CRTC2_CUR_EN) &&
+           (s->regs.cur_hv_pos >> 16) < h &&
+           (s->regs.cur_hv_pos & 0xffff) < v;
+}
+
 static void ati_cursor_define(ATIVGAState *s)
 {
     uint64_t data[128];
@@ -1170,7 +1187,7 @@ static void ati_mm_write_reg(void *opaque, hwaddr addr,
                 }
                 dpy_mouse_set(s->vga.con, s->regs.cur_hv_pos >> 16,
                               s->regs.cur_hv_pos & 0xffff,
-                              (s->regs.crtc_gen_cntl & CRTC2_CUR_EN) != 0);
+                              ati_cursor_on_screen(s));
             }
         } else if (!s->cursor_guest_mode &&
                    (s->regs.crtc_gen_cntl & CRTC2_CUR_EN) &&
@@ -1395,7 +1412,8 @@ static void ati_mm_write_reg(void *opaque, hwaddr addr,
         if (!s->cursor_guest_mode &&
             (s->regs.crtc_gen_cntl & CRTC2_CUR_EN) && !(t & BIT(31))) {
             dpy_mouse_set(s->vga.con, s->regs.cur_hv_pos >> 16,
-                          s->regs.cur_hv_pos & 0xffff, true);
+                          s->regs.cur_hv_pos & 0xffff,
+                          ati_cursor_on_screen(s));
         }
         break;
     }
