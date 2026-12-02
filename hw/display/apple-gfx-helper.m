@@ -124,25 +124,29 @@ static int helper_app_connect(int frame_fd)
     }
     return fd;
 }
-/* The window's size first (the guest's default), then smaller sizes of the
- * same aspect ratio, so the guest can pick another one in System Preferences >
- * Displays and it still fills the window. Sizes of another aspect ratio
- * (common Mac panels) were letterboxed. */
+/* The window's size first (the guest's default), then larger and smaller
+ * sizes of the same aspect ratio, so the guest can pick another one in System
+ * Preferences > Displays and it still fills the window. Sizes of another
+ * aspect ratio (common Mac panels) were letterboxed. */
 static NSArray<PGDisplayMode *> *apple_gfx_helper_modes(uint32_t frame_width, uint32_t frame_height)
 {
-    static const uint32_t extra_widths[] = {
-        3840, 3456, 3200, 3024, 2880, 2560, 2304, 2048, 1920, 1680, 1440, 1280, 1152, 1024,
-    };
+    /* Like a Retina Mac's Scaled choices: sizes around the window's, larger
+     * and smaller, in thousandths of its width (the kit's VMsvga2 offers the
+     * same set to Lion ... High Sierra). */
+    static const uint32_t factors[] = { 1190, 1100, 868, 759, 677, 600 };
     NSMutableArray<PGDisplayMode *> *modes = [NSMutableArray array];
     PGDisplayCoord_t resolution = {frame_width, frame_height};
     PGDisplayMode *mode = [[NSClassFromString(@"PGDisplayMode") alloc]
         initWithSizeInPixels:resolution refreshRateInHz:60];
     [modes addObject:mode];
     [mode release];
-    for (size_t i = 0; i < sizeof(extra_widths) / sizeof(extra_widths[0]); i++) {
-        uint32_t width = extra_widths[i];
-        uint32_t height = (uint32_t)(((uint64_t)width * frame_height / frame_width + 1) & ~1ULL);
-        if (width >= frame_width || height < 600) {
+    for (size_t i = 0; i < sizeof(factors) / sizeof(factors[0]); i++) {
+        /* multiples of 4 pixels: an even "looks like" size at scale 2 */
+        uint32_t width = (uint32_t)(((uint64_t)frame_width * factors[i] + 2000) / 4000 * 4);
+        uint32_t height = (uint32_t)(((uint64_t)width * frame_height + 2ULL * frame_width) /
+                                     (4ULL * frame_width) * 4);
+        if (width == frame_width || width < 800 || height < 600 ||
+            width > APPLE_GFX_OOP_MAX_DIMENSION || height > APPLE_GFX_OOP_MAX_DIMENSION) {
             continue;
         }
         PGDisplayCoord_t size = {width, height};
