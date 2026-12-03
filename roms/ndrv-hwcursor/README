@@ -17,3 +17,10 @@ whenever it fits (IOGraphics-179, IOFramebuffer::convertCursorImage).
 Rebuild (plain Python 3, no other dependencies):
 
     python3 build.py qemu_vga.orig.ndrv ../../pc-bios/qemu_vga_hwc.ndrv
+
+Panel modes (added for UTM): ParseEdid's entry branches to a hook that reads
+eight sizes from ppc-mac-gpu (BAR + 0xFF20 + 4k, w | h << 16) into the
+extended-standard-timing entries 34-39, 44 and 45, which the device's EDID
+then offers. UTM sets them from the host screen (xres/yres): its size in
+points below the notch and smaller sizes of its shape.
+

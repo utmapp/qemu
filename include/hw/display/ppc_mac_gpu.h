@@ -821,6 +821,9 @@ struct PPCMacGPUState {
      */
     bool     disp_stride_override_active;
     uint32_t disp_stride_override_value;   /* bytes per scanline */
+    /* programmed mode the override was seen in (width << 16 | height,
+     * bpp); 0 = not known (restored from a snapshot: keep it) */
+    uint32_t disp_stride_override_size, disp_stride_override_bpp;
 
     /*
      * Render targets the Metal backend drew into during the current frame.
@@ -845,6 +848,8 @@ struct PPCMacGPUState {
     uint32_t hwc_pix[64 * 64];
     uint32_t hwc_w, hwc_h, hwc_idx;
     bool host_aspect_modes;       /* EDID offers the patched NDRV's 1.545 modes */
+    uint32_t panel_w, panel_h;    /* host screen in points (xres/yres) */
+    uint32_t panel_modes[8];      /* w | h << 16 for the NDRV's panel entries */
     bool gl_zero_copy;            /* GL display: show VRAM without a CPU copy */
     int32_t hwc_x, hwc_y;
     /* hotspot inside the image, from HWC reg 0x1C (0,0 with older NDRVs) */

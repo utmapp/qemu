@@ -27,6 +27,12 @@ STUB_SET = 0x1070        # control 22
 STUB_DRAW = 0x10a0       # control 23
 STUB_STATE = 0x10d0      # status 23
 
+# ParseEdid(UInt8 *edid): fills the mode list from the EDID; its first
+# instruction (mflr r0) is replaced by a branch to the panel-mode hook.
+PARSE_EDID = 0x28c0
+EXT_TABLE = 0xd24        # edidExtStdVModes: {UInt32 w, h}, TOC-relative
+PANEL_ENTRIES = (34, 35, 36, 37, 38, 39, 44, 45)
+
 CUR_MAX = 64
 
 # ---------------------------------------------------------------- assembler
@@ -51,6 +57,7 @@ def or_(ra, rs, rb): return X(rs, ra, rb, 444)
 def mullw(rt, ra, rb): return X(rt, ra, rb, 235)
 def slwi(ra, rs, n): return (21 << 26) | (rs << 21) | (ra << 16) | (n << 11) | (0 << 6) | ((31 - n) << 1)
 def andi_(ra, rs, v): return D(28, rs, ra, v)
+def srwi(ra, rs, n): return (21 << 26) | (rs << 21) | (ra << 16) | ((32 - n) << 11) | (n << 6) | (31 << 1)
 MFLR0 = 0x7c0802a6
 MTLR0 = 0x7c0803a6
 MTCTR0 = 0x7c0903a6
@@ -129,7 +136,6 @@ def build(src, dst):
     # (1856x1392 / 1792x1344 CRT modes) become modes at the aspect ratio of
     # a 2880x1864 Retina panel (1440x932 points, 1.545), offered by
     # ppc-mac-gpu's EDID when host-aspect-modes=on.
-    EXT_TABLE = 0xd24                   # edidExtStdVModes: {UInt32 w, h}
     # Entries 38-39 (duplicate 1600x1200) and 44-45 (1920x1440) become modes
     # for the area below the notch (1710x1074 points, 1.592).
     MODES = {34: (1440, 932), 35: (1280, 828), 36: (1152, 746), 37: (1680, 1088),
@@ -244,6 +250,23 @@ def build(src, dst):
     a.label('set_out')
     a(lwz(0, 72, 1), addi(1, 1, 64), MTLR0, BLR)
 
+    # ParseEdid hook: before the mode list is built, take the panel entries'
+    # sizes from ppc-mac-gpu (0xFF20 + 4k = w | h << 16; 0 keeps the entry),
+    # so they follow the host screen: its size in points and smaller sizes
+    # of its shape. Then run the displaced mflr r0 and continue.
+    a.label('panel')
+    a(addi(4, 2, GLOBAL), lwz(5, G_REGS, 4), addi(5, 5, 0x7F80), addi(5, 5, 0x7F80))
+    a(addi(6, 2, EXT_TABLE))
+    for k, idx in enumerate(PANEL_ENTRIES):
+        a(li(7, 0x20 + 4 * k), lwbrx(8, 5, 7), cmplwi(8, 0))
+        a.br('beq', 'panel_%d' % k)
+        a(andi_(9, 8, 0xffff), srwi(10, 8, 16))
+        a(stw(9, 8 * idx, 6), stw(10, 8 * idx + 4, 6))
+        a.label('panel_%d' % k)
+    a(MFLR0)
+    a.labels['parse_edid_body'] = PARSE_EDID + 4
+    a.br('b', 'parse_edid_body')
+
     newcode = a.link()
     code['body'] += newcode
     while len(code['body']) % 16:
@@ -261,6 +284,8 @@ def build(src, dst):
     patch_branch(STUB_SET, 'set')
     patch_branch(STUB_DRAW, 'draw')
     patch_branch(STUB_STATE, 'state')
+    assert be32(code['body'], PARSE_EDID) == MFLR0, hex(PARSE_EDID)
+    patch_branch(PARSE_EDID, 'panel')
 
     # ---- reassemble loader
     NL = bytearray(56)

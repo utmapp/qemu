@@ -1393,23 +1393,47 @@ static bool ppcgpu_stride_diag(void)
  * taking it would size the shadow buffer (and the surface handed to the UI)
  * shorter than the rows read out of it.
  */
+/*
+ * The mode the CRTC registers describe now. The display picks a new mode up
+ * on its next update, but the compositor draws in it as soon as the guest has
+ * programmed it: a BLT pitch belongs to this mode, not to s->disp.
+ */
+static void r200_programmed_mode(PPCMacGPUState *s, uint32_t *width,
+                                 uint32_t *height, uint32_t *bpp)
+{
+    *width = (((s->regs.crtc_h_total_disp >> 16) & 0xFF) + 1) * 8;
+    *height = ((s->regs.crtc_v_total_disp >> 16) & 0x7FF) + 1;
+    switch (s->regs.crtc_gen_cntl & R200_CRTC_PIX_WIDTH_MASK) {
+    case R200_CRTC_PIX_WIDTH_8BPP:  *bpp = 8;  break;
+    case R200_CRTC_PIX_WIDTH_15BPP: *bpp = 15; break;
+    case R200_CRTC_PIX_WIDTH_16BPP: *bpp = 16; break;
+    case R200_CRTC_PIX_WIDTH_24BPP: *bpp = 24; break;
+    default:                        *bpp = 32; break;
+    }
+}
+
 static void r200_set_present_pitch(PPCMacGPUState *s, uint32_t dst_pitch)
 {
-    uint32_t min = s->disp.width * ((s->disp.bpp + 7) / 8);
+    uint32_t w, h, bpp, min;
 
+    r200_programmed_mode(s, &w, &h, &bpp);
+    min = w * ((bpp + 7) / 8);
     if (dst_pitch < min) {
         static int pitch_reject_log;
         if (pitch_reject_log < 10) {
             if (ppcgpu_stride_diag()) fprintf(stderr, "[STRIDE_CHANGE] ignoring BLT pitch %u for "
-                    "%ux%u@%u (needs %u)\n", dst_pitch, s->disp.width,
-                    s->disp.height, s->disp.bpp, min);
+                    "%ux%u@%u (needs %u)\n", dst_pitch, w, h, bpp, min);
             pitch_reject_log++;
         }
         return;
     }
     s->disp_stride_override_active = true;
     s->disp_stride_override_value = dst_pitch;
-    s->disp.stride = dst_pitch;
+    s->disp_stride_override_size = w << 16 | h;
+    s->disp_stride_override_bpp = bpp;
+    if (s->disp.width == w && s->disp.height == h && s->disp.bpp == bpp) {
+        s->disp.stride = dst_pitch;
+    }
     s->display_invalid = true;
 }
 
@@ -1498,30 +1522,29 @@ static bool ppc_mac_gpu_update_display_mode(PPCMacGPUState *s)
     }
 
     /*
-     * Clear the stride override on a resolution change: it belongs to the
-     * mode it was captured in.  This has to happen before the override is
-     * applied below, or the frame that changes resolution gets the old
-     * mode's pitch with the new mode's width -- a stride shorter than a
-     * scanline, which walks off the end of the framebuffer.
+     * The stride override belongs to the mode it was seen in (the mode the
+     * guest had programmed, which the display may not have picked up yet):
+     * clear it once the display shows another mode, before it is applied
+     * below, or the new mode gets the old mode's pitch.
      *
-     * Coming from no mode at all is not a resolution change.  A machine
-     * woken from sleep is a fresh device that has just had the sleeping
-     * one's registers and learned scanline length poured into it, and its
-     * first display update therefore reads as 0x0 -> 1680x1050 -- which
-     * threw away the very override the snapshot had just restored, and the
-     * desktop came back sheared into bands.  There is nothing to protect
-     * here: with no previous mode there is no stale pitch to carry over.
+     * An override restored from a snapshot (a machine woken from sleep) has
+     * no recorded mode: it belongs to the mode the snapshot restored, which
+     * this first update reads. Throwing it away sheared the desktop.
      */
+    if (s->disp_stride_override_active && !s->disp_stride_override_size) {
+        s->disp_stride_override_size = m->width << 16 | m->height;
+        s->disp_stride_override_bpp = m->bpp;
+    }
     if (s->disp_stride_override_active &&
-        old.width != 0 && old.height != 0 &&
-        (old.width != m->width || old.height != m->height ||
-         old.bpp != m->bpp)) {
+        (s->disp_stride_override_size != (m->width << 16 | m->height) ||
+         s->disp_stride_override_bpp != m->bpp)) {
         if (ppcgpu_stride_diag()) fprintf(stderr, "[STRIDE_CHANGE] mode change %ux%u->%ux%u: "
                 "clearing stride override (was %u)\n",
                 old.width, old.height, m->width, m->height,
                 s->disp_stride_override_value);
         s->disp_stride_override_active = false;
         s->disp_stride_override_value = 0;
+        s->disp_stride_override_size = s->disp_stride_override_bpp = 0;
     }
 
     /*
@@ -10035,6 +10058,40 @@ static bool is_r300_register(uint32_t addr)
 #define PPC_MAC_GPU_HWC_MAGIC 0x48574331
 
 /*
+ * Panel modes for qemu_vga_hwc.ndrv, read once when it parses the EDID:
+ * 0xFF20 + 4 * k is w | h << 16 for the k-th of its eight panel entries
+ * (extended standard timings 34-39, 44, 45), 0 if there is no panel.
+ */
+#define PPC_MAC_GPU_PANEL_BASE 0xFF20
+#define PPC_MAC_GPU_PANEL_END  0xFF40
+
+/*
+ * The host screen (xres x yres points, below the notch) and smaller sizes of
+ * its shape, so a mode fills the screen 1:1 on any Mac. Widths are whole
+ * 8-pixel characters; a size too small for the desktop repeats the screen
+ * size, which the NDRV's list drops as a duplicate.
+ */
+static void ppc_mac_gpu_panel_modes(PPCMacGPUState *s)
+{
+    static const uint16_t permille[8] = {
+        1000, 934, 868, 800, 759, 700, 677, 600
+    };
+    uint32_t w0 = s->panel_w & ~7u, h0 = s->panel_h & ~1u;
+    int k;
+
+    for (k = 0; k < 8; k++) {
+        uint32_t w = (w0 * permille[k] / 1000) & ~7u;
+        uint32_t h = ((w * h0 + w0 / 2) / w0) & ~1u;
+
+        if (w < 640 || h < 480) {
+            w = w0;
+            h = h0;
+        }
+        s->panel_modes[k] = w | h << 16;
+    }
+}
+
+/*
  * X/Y from the NDRV are the image's top-left. The hotspot (reg 0x1C) puts
  * the host pointer on the cursor's tip: SPICE client mode draws the image
  * at pointer - hot, and server mode wants the hotspot's screen position.
@@ -10260,6 +10317,10 @@ static uint64_t ppc_mac_gpu_mmio_read(void *opaque, hwaddr addr,
 
     if (addr >= PPC_MAC_GPU_HWC_BASE && addr < PPC_MAC_GPU_HWC_END) {
         return size == 4 ? ppc_mac_gpu_hwc_read(s, addr - PPC_MAC_GPU_HWC_BASE) : 0;
+    }
+    if (addr >= PPC_MAC_GPU_PANEL_BASE && addr < PPC_MAC_GPU_PANEL_END) {
+        return size == 4 && s->panel_w ?
+               s->panel_modes[(addr - PPC_MAC_GPU_PANEL_BASE) / 4] : 0;
     }
 
     if (addr >= 0x780 && addr < 0x7C0) {
@@ -12674,6 +12735,7 @@ static void ppc_mac_gpu_reset(DeviceState *dev)
     s->edid_read_done = false;
     s->disp_stride_override_active = false;
     s->disp_stride_override_value = 0;
+    s->disp_stride_override_size = s->disp_stride_override_bpp = 0;
     s->host_data_active = false;
     s->pm4_fifo_idx = 0;
     s->pm4_pkt_count = 0;
@@ -12929,6 +12991,16 @@ static void ppc_mac_gpu_realize(PCIDevice *dev, Error **errp)
         qdev_realize_and_unref(DEVICE(i2cddc), BUS(i2cbus), &error_abort);
     }
 
+    if (s->panel_w || s->panel_h) {
+        if (s->panel_w < 640 || s->panel_h < 480 ||
+            s->panel_w > 4096 || s->panel_h > 4096) {
+            error_setg(errp, "%s: xres/yres %ux%u out of range (640x480-4096x4096)",
+                       object_get_typename(obj), s->panel_w, s->panel_h);
+            return;
+        }
+        ppc_mac_gpu_panel_modes(s);
+    }
+
     /* Build EDID blob for NDRV byte-read compatibility.
      * The QEMU VGA NDRV reads EDID by doing byte reads at MMIO offsets 0x00-0x7F.
      * On a real Bochs VGA, EDID is mapped there. On our ATI device, those offsets
@@ -13069,7 +13141,9 @@ static void ppc_mac_gpu_realize(PCIDevice *dev, Error **errp)
         for (i = 114; i < 126; i++) e[i] = 0x00;
         e[116] = 0x08;                     /* 1440x900 */
         e[117] = 0x08;                     /* 1680x1050 */
-        if (s->host_aspect_modes) {
+        if (s->host_aspect_modes || s->panel_w) {
+            /* with xres/yres the NDRV takes these entries' sizes from
+             * PPC_MAC_GPU_PANEL_BASE instead */
             e[118] = 0xFC;                 /* entries 34-39 */
             e[119] = 0x30;                 /* entries 44-45 */
         }
@@ -13246,6 +13320,8 @@ static void ppc_mac_gpu_exit(PCIDevice *dev)
 static const Property ppc_mac_gpu_properties[] = {
     DEFINE_PROP_UINT32("vgamem_mb", PPCMacGPUState, vram_size_mb, 128),
     DEFINE_PROP_BOOL("host-aspect-modes", PPCMacGPUState, host_aspect_modes, false),
+    DEFINE_PROP_UINT32("xres", PPCMacGPUState, panel_w, 0),
+    DEFINE_PROP_UINT32("yres", PPCMacGPUState, panel_h, 0),
     DEFINE_PROP_BOOL("gl-zero-copy", PPCMacGPUState, gl_zero_copy, true),
     DEFINE_PROP_STRING("biosrom", PPCMacGPUState, biosrom),
     DEFINE_PROP_STRING("renderer", PPCMacGPUState, renderer_name),
