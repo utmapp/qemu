@@ -2007,12 +2007,15 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
          * Detailed timings in VESA CVT reduced blanking, which is what Mac
          * OS 9 saves a chosen mode as: the preferred size (QEMU's generic
          * timing for it was not one the driver matched to a saved mode, so
-         * a guest set to the host size fell back to 1152x870 at boot), and
-         * two smaller sizes of its shape in the established-timings-III and
-         * name slots (unused by the driver), so Monitors offers modes that
-         * fill the host screen at more than one size.  ATI's 2001 driver
+         * a guest set to the host size fell back to 1152x870 at boot), a
+         * smaller size of its shape, and 1680x1050, in the preferred,
+         * established-timings-III and name slots (the last two unused by the
+         * driver), so Monitors offers a mode that fills the host screen at
+         * more than one size plus the common 16:10 one.  ATI's 2001 driver
          * reads standard-timing aspect 00 as 1:1, not 16:10, so standard
-         * timings cannot carry them.
+         * timings cannot carry them.  Where 1680x1050 is the preferred size
+         * or doesn't fit in it, the name slot gets another size of the
+         * preferred size's shape.
          */
         {
             static const uint16_t permille[2] = { 868, 759 };
@@ -2026,6 +2029,11 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
                 uint32_t w = (pw * permille[k] / 1000) & ~7u;
                 uint32_t h = ((w * ph + pw / 2) / pw) & ~1u;
 
+                if (k == 1 && pw >= 1680 && ph >= 1050 &&
+                    (pw != 1680 || ph != 1050)) {
+                    w = 1680;
+                    h = 1050;
+                }
                 if (w >= 640 && h >= 480) {
                     ati_edid_cvt_rb(e + slot[k], w, h);
                 }
