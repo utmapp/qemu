@@ -10,6 +10,8 @@ device", the tree `pc-bios/openbios-ppc` is built from).
 |---|---|
 | `openbios-ati-radeon.diff` | Programs a boot mode through the ATI CRTC registers and publishes the Radeon properties (`ATY,Rage6p` node).  Built as `pc-bios/openbios-ppc-r100`.  From ClassicMac `ati/openbios-ati-radeon.patch` / RetroBoot `emulator/openbios/retroboot-ati-radeon.patch` (SHA-256 `c6282bb965fdb742d9a5c25bfdacd2aa7c3a1b460971b99b5d64866996bd0a88`). |
 | `openbios-ati-radeon-retail.diff` | On top of the above: names the node `ATY,RADEONp` and adds the retail Radeon Mac Edition properties.  Built as `pc-bios/openbios-ppc-r100-retail`. |
+| `openbios-ati-radeon-atya.diff` | On top of the retail patch: publishes the `ATY,ATYA` boot mode QEMU's device reports, so Mac OS 9's ATI driver opens in the firmware's mode. |
+| `openbios-ati-radeon-graypage.diff` | On top of the above: sets `AAPL,gray-page`, so the ATI driver clears the screen to solid gray at startup (as on a real Mac), not to its dithered pattern. |
 | `openbios-classic-macos-8.diff` | ClassicMac's Mac OS 8/9 profile patch.  Evaluation only; not built into `pc-bios`. |
 
 ## Building
@@ -23,8 +25,10 @@ as ClassicMac's `scripts/build-openbios.sh` does:
     cd openbios
     git checkout e1e703ac0ad615ab0d7edea54db600aaa629bf07
     git apply /path/to/qemu/roms/openbios-ati-r100/openbios-ati-radeon.diff
-    # for the retail variant also:
+    # for the retail variant (pc-bios/openbios-ppc-r100-retail) also:
     #   git apply .../openbios-ati-radeon-retail.diff
+    #   git apply .../openbios-ati-radeon-atya.diff
+    #   git apply .../openbios-ati-radeon-graypage.diff
     docker run --rm --platform linux/amd64 \
       -e "EXTRACFLAGS=-Wno-array-bounds -Wno-address-of-packed-member" \
       -v "$PWD":/src -w /src \
@@ -35,7 +39,7 @@ as ClassicMac's `scripts/build-openbios.sh` does:
 The banner date was pinned with a `date` shim so the build is reproducible.
 Sanity checks used: `strings openbios-ppc-r100 | grep ATY,Rage6p` and
 `grep screamer` match; the retail image contains `ATY,RADEONp` and no
-`ATY,Rage6p`.
+`ATY,Rage6p`, and contains `AAPL,gray-page`.
 
 ## Use
 
