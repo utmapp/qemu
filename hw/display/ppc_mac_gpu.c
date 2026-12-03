@@ -10067,17 +10067,33 @@ static bool is_r300_register(uint32_t addr)
 
 /*
  * The host screen (xres x yres points, below the notch) and smaller sizes of
- * its shape, so a mode fills the screen 1:1 on any Mac. Widths are whole
- * 8-pixel characters; a size too small for the desktop repeats the screen
- * size, which the NDRV's list drops as a duplicate.
+ * its shape, so a mode fills the screen 1:1 on any Mac. The Radeon 9700 and
+ * 9000 drive at most 2048x1536 (and Tiger's Quartz Extreme textures stop at
+ * 2048): a larger screen gets the largest size of its shape within that.
+ * Widths are whole 8-pixel characters; a size too small for the desktop
+ * repeats the largest size, which the NDRV's list drops as a duplicate.
  */
+#define PPC_MAC_GPU_PANEL_MAX_W 2048
+#define PPC_MAC_GPU_PANEL_MAX_H 1536
+
 static void ppc_mac_gpu_panel_modes(PPCMacGPUState *s)
 {
     static const uint16_t permille[8] = {
         1000, 934, 868, 800, 759, 700, 677, 600
     };
-    uint32_t w0 = s->panel_w & ~7u, h0 = s->panel_h & ~1u;
+    uint32_t w0 = s->panel_w, h0 = s->panel_h;
     int k;
+
+    if (w0 > PPC_MAC_GPU_PANEL_MAX_W) {
+        h0 = h0 * PPC_MAC_GPU_PANEL_MAX_W / w0;
+        w0 = PPC_MAC_GPU_PANEL_MAX_W;
+    }
+    if (h0 > PPC_MAC_GPU_PANEL_MAX_H) {
+        w0 = w0 * PPC_MAC_GPU_PANEL_MAX_H / h0;
+        h0 = PPC_MAC_GPU_PANEL_MAX_H;
+    }
+    w0 &= ~7u;
+    h0 &= ~1u;
 
     for (k = 0; k < 8; k++) {
         uint32_t w = (w0 * permille[k] / 1000) & ~7u;
