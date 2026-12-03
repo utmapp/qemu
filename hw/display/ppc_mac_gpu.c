@@ -1401,8 +1401,8 @@ static bool ppcgpu_stride_diag(void)
 static void r200_programmed_mode(PPCMacGPUState *s, uint32_t *width,
                                  uint32_t *height, uint32_t *bpp)
 {
-    *width = (((s->regs.crtc_h_total_disp >> 16) & 0xFF) + 1) * 8;
-    *height = ((s->regs.crtc_v_total_disp >> 16) & 0x7FF) + 1;
+    *width = (((s->regs.crtc_h_total_disp >> 16) & 0x1FF) + 1) * 8;
+    *height = ((s->regs.crtc_v_total_disp >> 16) & 0xFFF) + 1;
     switch (s->regs.crtc_gen_cntl & R200_CRTC_PIX_WIDTH_MASK) {
     case R200_CRTC_PIX_WIDTH_8BPP:  *bpp = 8;  break;
     case R200_CRTC_PIX_WIDTH_15BPP: *bpp = 15; break;
@@ -1463,11 +1463,11 @@ static bool ppc_mac_gpu_update_display_mode(PPCMacGPUState *s)
     m->crtc_ext = true;
 
     /* Extract display dimensions from CRTC timing registers */
-    /* H_TOTAL_DISP: bits [7:0] = h_total/8-1, bits [23:16] = h_disp/8-1 */
-    m->width = (((h_total_disp >> 16) & 0xFF) + 1) * 8;
+    /* H_TOTAL_DISP: bits [9:0] = h_total/8-1, bits [24:16] = h_disp/8-1 */
+    m->width = (((h_total_disp >> 16) & 0x1FF) + 1) * 8;
 
-    /* V_TOTAL_DISP: bits [10:0] = v_total-1, bits [26:16] = v_disp-1 */
-    m->height = ((v_total_disp >> 16) & 0x7FF) + 1;
+    /* V_TOTAL_DISP: bits [11:0] = v_total-1, bits [27:16] = v_disp-1 */
+    m->height = ((v_total_disp >> 16) & 0xFFF) + 1;
 
     /* Sanity check dimensions */
     if (m->width < 64 || m->width > 4096 ||
