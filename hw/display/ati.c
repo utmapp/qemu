@@ -2008,25 +2008,27 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
          * OS 9 saves a chosen mode as: the preferred size (QEMU's generic
          * timing for it was not one the driver matched to a saved mode, so
          * a guest set to the host size fell back to 1152x870 at boot), and
-         * two 16:10 sizes in the established-timings-III and name slots
-         * (unused by the driver).  ATI's 2001 driver reads standard-timing
-         * aspect 00 as 1:1, not 16:10, so those never reached Monitors.
+         * two smaller sizes of its shape in the established-timings-III and
+         * name slots (unused by the driver), so Monitors offers modes that
+         * fill the host screen at more than one size.  ATI's 2001 driver
+         * reads standard-timing aspect 00 as 1:1, not 16:10, so standard
+         * timings cannot carry them.
          */
         {
-            static const uint16_t extra[][2] = {
-                { 1680, 1050 }, { 1440, 900 }, { 1280, 800 },
-            };
+            static const uint16_t permille[2] = { 868, 759 };
             static const unsigned slot[2] = { 72, 108 };
-            unsigned n = 0;
+            uint32_t pw = s->i2cddc.edid_info.prefx;
+            uint32_t ph = s->i2cddc.edid_info.prefy;
 
-            ati_edid_cvt_rb(e + 54, s->i2cddc.edid_info.prefx,
-                            s->i2cddc.edid_info.prefy);
-            for (int k = 0; k < ARRAY_SIZE(extra) && n < 2; k++) {
-                if (extra[k][0] == s->i2cddc.edid_info.prefx &&
-                    extra[k][1] == s->i2cddc.edid_info.prefy) {
-                    continue;
+            ati_edid_cvt_rb(e + 54, pw, ph);
+            for (int k = 0; k < ARRAY_SIZE(permille); k++) {
+                /* whole 8-pixel characters wide, even height, same shape */
+                uint32_t w = (pw * permille[k] / 1000) & ~7u;
+                uint32_t h = ((w * ph + pw / 2) / pw) & ~1u;
+
+                if (w >= 640 && h >= 480) {
+                    ati_edid_cvt_rb(e + slot[k], w, h);
                 }
-                ati_edid_cvt_rb(e + slot[n++], extra[k][0], extra[k][1]);
             }
         }
         for (int i = 0; i < 127; i++) {
