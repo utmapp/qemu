@@ -87,6 +87,21 @@ static bool gpu_diag_on(void)
     return on;
 }
 
+/*
+ * Trace switches read on hot paths (MMIO reads, TCL port writes, PM4
+ * packets): the environment is read once, not on every access.
+ */
+static bool gpu_env_switch(int *cache, const char *name)
+{
+    if (*cache < 0) {
+        *cache = getenv(name) != NULL;
+    }
+    return *cache;
+}
+
+static int env_vp_trace = -1, env_stall_trace = -1;
+static int env_poll_trace = -1, env_fence_trace = -1;
+
 /* ========================================================================
  * Framebuffer write watch — Phase A drag body audit
  * Logs every non-SRT write to the visible framebuffer.
@@ -6887,7 +6902,7 @@ static bool ppc_mac_gpu_r200_draw_now(PPCMacGPUState *s, const uint32_t *d,
     if (vertex_program) {
         static uint32_t last_cntl[2];
         uint32_t c1 = R3D(0x22D0), c2 = R3D(0x22D4);
-        if ((c1 != last_cntl[0] || c2 != last_cntl[1]) && getenv("POWEREMU_VP_TRACE")) {
+        if ((c1 != last_cntl[0] || c2 != last_cntl[1]) && gpu_env_switch(&env_vp_trace, "POWEREMU_VP_TRACE")) {
             uint32_t first = c1 & 0x3FF, last = (c1 >> 20) & 0x3FF;
             last_cntl[0] = c1; last_cntl[1] = c2;
             fprintf(stderr, "ppc-mac-gpu vp inputs: fmt0=0x%08x fmt1=0x%08x arrays=%u "
@@ -7360,7 +7375,7 @@ static bool ppc_mac_gpu_r200_draw_now(PPCMacGPUState *s, const uint32_t *d,
                 st.out_tex[t][3] = 1.0f;
             }
             ppc_mac_gpu_vp_run(&st, vp_prog, vp_count);
-            if (getenv("POWEREMU_VP_TRACE")) {
+            if (gpu_env_switch(&env_vp_trace, "POWEREMU_VP_TRACE")) {
                 static int shown; static uint32_t shown_for;
                 if (vp_count != shown_for) { shown_for = vp_count; shown = 0; }
                 if (shown++ < 3) {
@@ -10197,7 +10212,7 @@ static uint64_t ppc_mac_gpu_mmio_read(void *opaque, hwaddr addr,
      * for something; this says what it touched on the way in, and what it
      * keeps touching while stuck.
      */
-    if (getenv("POWEREMU_STALL_TRACE")) {
+    if (gpu_env_switch(&env_stall_trace, "POWEREMU_STALL_TRACE")) {
         static struct { uint32_t addr, val; bool wr; } ring[256];
         static unsigned n;
         static int64_t last_draw_seen;
@@ -10298,7 +10313,7 @@ static uint64_t ppc_mac_gpu_mmio_read(void *opaque, hwaddr addr,
      * this says which -- Halo's title screen draws and then stops, with its
      * sound looping, so something it waits for never arrives.
      */
-    if (getenv("POWEREMU_POLL_TRACE")) {
+    if (gpu_env_switch(&env_poll_trace, "POWEREMU_POLL_TRACE")) {
         static uint32_t count[0x4000 / 4];
         static int64_t next_report;
         int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
@@ -10842,7 +10857,7 @@ static uint64_t ppc_mac_gpu_mmio_read(void *opaque, hwaddr addr,
     case R200_SCRATCH_REG0 ... R200_SCRATCH_REG5: {
         int scratch_idx = (addr - R200_SCRATCH_REG0) / 4;
         val = s->regs.scratch_reg[scratch_idx];
-        if (getenv("POWEREMU_FENCE_TRACE")) {
+        if (gpu_env_switch(&env_fence_trace, "POWEREMU_FENCE_TRACE")) {
             static uint32_t last[6] = { 0xFFFFFFFF }; static int n;
             if (val != last[scratch_idx] && n++ < 40) {
                 last[scratch_idx] = val;
@@ -11254,7 +11269,7 @@ static void ppc_mac_gpu_tcl_port_write(PPCMacGPUState *s, hwaddr addr,
         s->regs.tcl_scalar_stride = (val >> 16) & 0xff;
         break;
     case 0x220C:    /* SE_TCL_SCALAR_DATA_REG */
-        if (getenv("POWEREMU_VP_TRACE")) {
+        if (gpu_env_switch(&env_vp_trace, "POWEREMU_VP_TRACE")) {
             static uint8_t seen_scalar[0x200];
             uint32_t sa = s->regs.tcl_scalar_addr & 0x1ff;
             if (!seen_scalar[sa]) {
