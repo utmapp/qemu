@@ -845,6 +845,25 @@ pvg = not_found
 metal = not_found
 quartzcore = not_found
 emulator_link_args = []
+hvdbt = not_found
+hvdbt_link_depends = []
+if get_option('hvdbt_engine') != ''
+  if host_arch != 'aarch64' or host_os != 'darwin'
+    error('hvdbt_engine requires an Apple silicon target slice')
+  endif
+  hvdbt_library = get_option('hvdbt_engine') / '.build/release/libEngine.a'
+  # Clang links the Swift static engine, so supply the selected Xcode's
+  # back-deployment archives that swiftc would normally add for macOS 11.
+  hvdbt_swiftc = run_command('xcrun', '--find', 'swiftc', check: true).stdout().strip()
+  hvdbt_swift_libs = fs.parent(hvdbt_swiftc) / '../lib/swift/macosx'
+  hvdbt = declare_dependency(
+    compile_args: ['-I' + get_option('hvdbt_engine') / 'Sources/CEngine/include'],
+    link_args: [hvdbt_library, '-L' + hvdbt_swift_libs, '-L/usr/lib/swift',
+                '-lswiftCompatibility56', '-lswiftCompatibilityConcurrency',
+                '-Wl,-rpath,/usr/lib/swift',
+                '-framework', 'Foundation', '-framework', 'Hypervisor'])
+  hvdbt_link_depends = files(hvdbt_library)
+endif
 midl = not_found
 widl = not_found
 pathcch = not_found
@@ -866,7 +885,7 @@ elif host_os == 'darwin'
   iokit = dependency('appleframeworks', modules: 'IOKit', required: false)
   iosurface = dependency('appleframeworks', modules: 'IOSurface', required: false)
   host_dsosuf = '.dylib'
-  pvg = dependency('appleframeworks', modules: ['ParavirtualizedGraphics', 'Metal'],
+  pvg = dependency('appleframeworks', modules: ['ParavirtualizedGraphics', 'Metal', 'Foundation', 'CoreGraphics'],
                    required: get_option('pvg'))
   metal = dependency('appleframeworks', modules: 'Metal', required: false)
   quartzcore = dependency('appleframeworks', modules: ['OpenGL', 'QuartzCore'], required: false)
@@ -2647,6 +2666,8 @@ if xen.found()
   config_host_data.set('CONFIG_XEN_CTRL_INTERFACE_VERSION', xen_ctrl_version)
 endif
 config_host_data.set('CONFIG_METAL', metal.found())
+# vmware-svga's in-process IOSurface display owner (hw/display/vmware_vga_gpu.c)
+config_host_data.set('CONFIG_VMSVGA_GPU_DISPLAY', host_os == 'darwin' and metal.found() and iosurface.found())
 config_host_data.set('QEMU_VERSION', '"@0@"'.format(meson.project_version()))
 config_host_data.set('QEMU_VERSION_MAJOR', meson.project_version().split('.')[0])
 config_host_data.set('QEMU_VERSION_MINOR', meson.project_version().split('.')[1])
@@ -3424,7 +3445,9 @@ foreach target : target_dirs
 
     # PVG is not cross-architecture.  Use accelerator_targets as a proxy to
     # figure out which target can support PVG on this host
-    if pvg.found() and target in accelerator_targets.get('CONFIG_HVF', [])
+    # VirtualIntelMac: x86_64 guests on an Apple silicon host reach the Intel
+    # PVG protocol through an out-of-process x86_64 helper (apple-gfx-helper).
+    if pvg.found() and (target == 'x86_64-softmmu' or target in accelerator_targets.get('CONFIG_HVF', []))
       target_kconfig += 'CONFIG_MAC_PVG=y'
     endif
 
@@ -4378,7 +4401,7 @@ foreach target : target_dirs
                c_args: c_args,
                dependencies: exe_deps + exe['dependencies'],
                objects: exe_objs,
-               link_depends: [block_syms, qemu_syms],
+               link_depends: [block_syms, qemu_syms] + hvdbt_link_depends,
                link_args: link_args,
                win_subsystem: exe['win_subsystem'])
 
