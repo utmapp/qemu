@@ -44,6 +44,11 @@
 #define COMMAND_LIMIT   256
 #define TRANSFER_LIMIT  256
 
+/* Leave the guest time to take the events off its ring */
+#define ISO_TRANSFER_LIMIT 32
+/* in microframes, 32 ms */
+#define ISO_CATCH_UP_LIMIT 256
+
 #define LEN_CAP         0x40
 #define LEN_OPER        (0x400 + 0x10 * XHCI_MAXPORTS)
 #define LEN_RUNTIME     ((XHCI_MAXINTRS + 1) * 0x20)
@@ -290,6 +295,8 @@ struct XHCIEPContext {
     /* iso xfer scheduling */
     unsigned int interval;
     int64_t mfindex_last;
+    /* when the ring of an iso ep was found empty, -1 while it is not */
+    int64_t mfindex_idle;
     QEMUTimer *kick_timer;
 };
 
@@ -1135,6 +1142,7 @@ static void xhci_init_epctx(XHCIEPContext *epctx,
     dequeue = xhci_addr64(ctx[2] & ~0xf, ctx[3]);
 
     epctx->type = (ctx[1] >> EP_TYPE_SHIFT) & EP_TYPE_MASK;
+    epctx->mfindex_idle = 0;
     epctx->pctx = pctx;
     epctx->max_psize = ctx[1]>>16;
     epctx->max_psize *= 1+((ctx[1]>>8)&0xff);
@@ -1271,6 +1279,10 @@ static int xhci_ep_nuke_xfers(XHCIState *xhci, unsigned int slotid,
     }
 
     epctx = slot->eps[epid-1];
+
+    /* The next transfer does not follow the ones that are dropped here */
+    timer_del(epctx->kick_timer);
+    epctx->mfindex_idle = epctx->mfindex_last;
 
     for (;;) {
         xfer = QTAILQ_FIRST(&epctx->transfers);
@@ -1775,12 +1787,24 @@ static void xhci_calc_iso_kick(XHCIState *xhci, XHCITransfer *xfer,
 {
     if (xfer->trbs[0].control & TRB_TR_SIA) {
         uint64_t asap = ROUND_UP(mfindex, epctx->interval);
+        int64_t since = MAX(epctx->mfindex_last, epctx->mfindex_idle);
+
+        /*
+         * The transfers of a busy endpoint are one interval apart, however
+         * late we are, unless it is more than a device can buffer. After the
+         * ring was empty, the guest has a few intervals to continue without
+         * a gap.
+         */
         if (asap >= epctx->mfindex_last &&
-            asap <= epctx->mfindex_last + epctx->interval * 4) {
+            asap - epctx->mfindex_last <= MAX(ISO_CATCH_UP_LIMIT,
+                                              epctx->interval * 4) &&
+            (epctx->mfindex_idle < 0 ||
+             asap <= since + epctx->interval * 4)) {
             xfer->mfindex_kick = epctx->mfindex_last + epctx->interval;
         } else {
             xfer->mfindex_kick = asap;
         }
+        epctx->mfindex_idle = -1;
     } else {
         xfer->mfindex_kick = ((xfer->trbs[0].control >> TRB_TR_FRAMEID_SHIFT)
                               & TRB_TR_FRAMEID_MASK) << 3;
@@ -1905,6 +1929,7 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
     XHCIRing *ring;
     USBEndpoint *ep = NULL;
     uint64_t mfindex;
+    bool iso;
     unsigned int count = 0;
     int length;
     int i;
@@ -1981,6 +2006,10 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
             if (epctx->type == ET_ISO_OUT || epctx->type == ET_ISO_IN) {
                 /* 4.10.3.1 */
                 XHCIEvent ev = { ER_TRANSFER };
+
+                if (epctx->mfindex_idle < 0) {
+                    epctx->mfindex_idle = xhci_mfindex_get(xhci);
+                }
                 ev.ccode  = epctx->type == ET_ISO_IN ?
                     CC_RING_OVERRUN : CC_RING_UNDERRUN;
                 ev.slotid = epctx->slotid;
@@ -2032,8 +2061,14 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
             xhci_xfer_unmap(xfer);
             break;
         }
-        if (count++ > TRANSFER_LIMIT) {
+        iso = epctx->type == ET_ISO_OUT || epctx->type == ET_ISO_IN;
+        if (count++ > (iso ? ISO_TRANSFER_LIMIT : TRANSFER_LIMIT)) {
             trace_usb_xhci_enforced_limit("transfers");
+            if (iso) {
+                /* There may be no completion or doorbell to continue from */
+                timer_mod(epctx->kick_timer,
+                          qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            }
             break;
         }
     }
