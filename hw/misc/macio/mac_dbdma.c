@@ -373,6 +373,10 @@ static void load_word(DBDMA_channel *ch, int key, uint32_t addr,
 
     dma_memory_read(&address_space_memory, addr, &current->cmd_dep, len,
                     MEMTXATTRS_UNSPECIFIED);
+    dma_memory_write(&address_space_memory,
+                     ch->regs[DBDMA_CMDPTR_LO] + offsetof(dbdma_cmd, cmd_dep),
+                     &current->cmd_dep, sizeof(current->cmd_dep),
+                     MEMTXATTRS_UNSPECIFIED);
 
     if (conditional_wait(ch))
         goto wait;
