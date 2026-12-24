@@ -160,13 +160,21 @@ static void hvf_log_stop(MemoryListener *listener,
 static void hvf_log_clear(MemoryListener *listener,
                           MemoryRegionSection *section)
 {
+    uint64_t page_size = qemu_real_host_page_size();
+    hwaddr start = section->offset_within_address_space;
+    hwaddr end = start + int128_get64(section->size);
+
     /*
      * The dirty page bits within section are being cleared.
      * Some number of those pages may have been dirtied and
      * the write permission enabled.  Reset the range read-only.
+     *
+     * Display devices clear the range they have drawn, which may start
+     * and end anywhere in a page.
      */
-    hvf_protect_clean_range(section->offset_within_address_space,
-                            int128_get64(section->size));
+    start = ROUND_DOWN(start, page_size);
+    end = ROUND_UP(end, page_size);
+    hvf_protect_clean_range(start, end - start);
 }
 
 static void hvf_region_add(MemoryListener *listener,
