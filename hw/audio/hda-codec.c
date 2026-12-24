@@ -343,12 +343,11 @@ static void hda_audio_output_cb(void *opaque, int avail)
     int64_t to_transfer = MIN(wpos - rpos, avail);
 
     if (wpos - rpos == B_SIZE) {
-        /* drop buffer, reset timer adjust */
-        st->rpos = 0;
-        st->wpos = 0;
-        st->buft_start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        /* Continue from here, but do not try to catch up */
+        st->buft_start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
+                         muldiv64(wpos, NANOSECONDS_PER_SECOND,
+                                  hda_bytes_per_second(st));
         trace_hda_audio_overrun(st->node->name);
-        return;
     }
 
     while (to_transfer) {
