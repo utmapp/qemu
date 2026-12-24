@@ -657,6 +657,7 @@ static void pmcr_write(CPUARMState *env, const ARMCPRegInfo *ri,
     env->cp15.c9_pmcr |= (value & PMCR_WRITABLE_MASK);
 
     pmu_op_finish(env);
+    pmu_update_irq(env);
 }
 
 static uint64_t pmcr_read(CPUARMState *env, const ARMCPRegInfo *ri)
