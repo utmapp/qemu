@@ -268,15 +268,10 @@ void qemu_spice_input_cleanup(void)
 {
     if (spice_pointer) {
         qemu_remove_mouse_mode_change_notifier(&spice_pointer->mouse_mode);
-        if (spice_pointer->absolute) {
-            spice_server_remove_interface(&spice_pointer->tablet.base);
-        }
-        spice_server_remove_interface(&spice_pointer->mouse.base);
         g_clear_pointer(&spice_pointer, g_free);
     }
     if (spice_kbd) {
         qemu_input_led_notifier_remove(&spice_kbd->led_notifier);
-        spice_server_remove_interface(&spice_kbd->sin.base);
         g_clear_pointer(&spice_kbd, g_free);
     }
 }
