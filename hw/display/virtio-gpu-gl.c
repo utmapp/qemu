@@ -143,6 +143,12 @@ static void virtio_gpu_gl_device_realize(DeviceState *qdev, Error **errp)
     g->parent_obj.conf.flags |= 1 << VIRTIO_GPU_FLAG_CONTEXT_INIT_ENABLED;
 #endif
 
+    if (virtio_gpu_hostmem_enabled(b->conf) &&
+        !memory_region_size(&b->hostmem)) {
+        error_setg(errp, "hostmem is only supported by PCI devices");
+        return;
+    }
+
 #if !defined(CONFIG_WIN32)
     if (virtio_gpu_hostmem_enabled(b->conf)) {
         map = qemu_ram_mmap(-1, b->conf.hostmem, qemu_real_host_page_size(),
