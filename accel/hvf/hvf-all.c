@@ -150,7 +150,8 @@ static void hvf_log_stop(MemoryListener *listener,
                          MemoryRegionSection *section, int old, int new)
 {
     assert(old != 0);
-    if (new == 0) {
+    /* ROMs and ROM devices are logged too, but never become writable */
+    if (new == 0 && !section->mr->readonly && !section->mr->rom_device) {
         hvf_unprotect_dirty_range(section->offset_within_address_space,
                                   int128_get64(section->size));
     }
