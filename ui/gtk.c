@@ -2472,7 +2472,19 @@ add_gfx_console(GtkDisplayState *s, QemuConsole *con)
             vc->gfx.dgc.ops = &gl_area_ctx_ops;
         } else {
 #ifdef CONFIG_X11
+            EGLint visual_id;
+            GdkVisual *visual = NULL;
+
             vc->gfx.drawing_area = gtk_drawing_area_new();
+            /* A window surface needs the visual of the EGL config */
+            if (eglGetConfigAttrib(qemu_egl_display, qemu_egl_config,
+                                   EGL_NATIVE_VISUAL_ID, &visual_id)) {
+                visual = gdk_x11_screen_lookup_visual(
+                    gdk_screen_get_default(), visual_id);
+            }
+            if (visual) {
+                gtk_widget_set_visual(vc->gfx.drawing_area, visual);
+            }
             /*
              * gtk_widget_set_double_buffered() was deprecated in 3.14.
              * It is required for opengl rendering on X11 though.  A
