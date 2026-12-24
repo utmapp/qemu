@@ -1176,6 +1176,8 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
             qemu_log_mask(LOG_GUEST_ERROR,
                           "%s: virgl_renderer_context_create_fence error: %s",
                           __func__, strerror(-ret));
+            virtio_gpu_ctrl_response_nodata(g, cmd,
+                                            VIRTIO_GPU_RESP_OK_NODATA);
         }
         return;
     }
@@ -1190,6 +1192,7 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
         qemu_log_mask(LOG_GUEST_ERROR,
                       "%s: virgl_renderer_create_fence error: %s",
                       __func__, strerror(ret));
+        virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
     }
 }
 
