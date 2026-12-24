@@ -181,7 +181,7 @@ static void hvf_dist_putbmp(GICv3State *s, hv_gic_distributor_reg_t offset,
          * the 1 bits.
          */
         if (clroffset != 0) {
-            reg = 0;
+            reg = ~0;
             hv_gic_set_distributor_reg(clroffset, reg);
             clroffset += 4;
         }
