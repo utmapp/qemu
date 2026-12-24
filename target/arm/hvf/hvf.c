@@ -1360,6 +1360,10 @@ hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range)
     }
 
     ret = hv_vm_create(config);
+    if (ret != HV_SUCCESS) {
+        goto cleanup;
+    }
+
     if (hvf_irqchip_in_kernel()) {
         if (__builtin_available(macOS 15.0, *)) {
             /*
