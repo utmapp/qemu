@@ -1293,6 +1293,9 @@ static void virtio_gpu_virgl_async_fence_bh(void *opaque)
                 if (cmd->cmd_hdr.ctx_id != f->ctx_id) {
                     continue;
                 }
+            } else if (f->ring_idx != UINT32_MAX) {
+                /* The fence of a ring says nothing about the others */
+                continue;
             }
             virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
             QTAILQ_REMOVE(&g->fenceq, cmd, next);
