@@ -584,10 +584,11 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
         cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID;
         return;
     }
-    g->parent_obj.enable = 1;
 
     if (!ss.resource_id) {
-        virtio_gpu_disable_scanout(g, ss.scanout_id);
+        if (g->parent_obj.enable) {
+            virtio_gpu_disable_scanout(g, ss.scanout_id);
+        }
         return;
     }
 
@@ -615,6 +616,7 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
         return;
     }
 
+    g->parent_obj.enable = 1;
     virtio_gpu_release_scanout_dmabuf(g, ss.scanout_id);
 
     qemu_console_resize(g->parent_obj.scanout[ss.scanout_id].con,
