@@ -2350,6 +2350,26 @@ static void hvf_sync_vtimer(CPUState *cpu)
     }
 }
 
+static void hvf_inject_external_abort(CPUState *cpu, vaddr addr, bool s1ptw,
+                                      bool iswrite)
+{
+    CPUARMState *env = cpu_env(cpu);
+    int cur_el, target_el;
+
+    cpu_synchronize_state(cpu);
+    cur_el = arm_current_el(env);
+    target_el = MAX(cur_el, 1);
+    if (cur_el == 0 && (arm_hcr_el2_eff(env) & HCR_TGE)) {
+        target_el = 2;
+    }
+
+    env->exception.vaddress = addr;
+    hvf_raise_exception(cpu, EXCP_DATA_ABORT,
+                        syn_data_abort_no_iss(cur_el == target_el, 0, 1, 0,
+                                              s1ptw, iswrite, 0x10),
+                        target_el);
+}
+
 static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
 {
     CPUARMState *env = cpu_env(cpu);
@@ -2432,13 +2452,10 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
             MemoryRegion *mr = address_space_translate(as, ipa, &xlat,
                                                        NULL, true,
                                                        MEMTXATTRS_UNSPECIFIED);
-            if (memory_region_is_ram(mr)) {
+            if (memory_region_is_ram(mr) && !mr->readonly) {
                 uintptr_t page_size = qemu_real_host_page_size();
                 intptr_t page_mask = -(intptr_t)page_size;
                 uint64_t ipa_page = ipa & page_mask;
-
-                /* TODO: Inject exception to the guest. */
-                assert(!mr->readonly);
 
                 if (memory_region_get_dirty_log_mask(mr)) {
                     memory_region_set_dirty(mr, xlat, page_size);
@@ -2450,17 +2467,16 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
             }
         }
 
-        /*
-         * TODO: If s1ptw, this is an error in the guest os page tables.
-         * Inject the exception into the guest.
-         */
-        assert(!s1ptw);
-
-        /*
-         * TODO: ISV will be 0 for SIMD or SVE accesses.
-         * Inject the exception into the guest.
-         */
-        assert(isv);
+        if (s1ptw || !isv) {
+            /*
+             * Either the page tables are not in RAM, or the instruction is
+             * one that the syndrome does not describe, e.g. a SIMD access or
+             * a load or store pair. We can not emulate it.
+             */
+            hvf_inject_external_abort(cpu, excp->virtual_address, s1ptw,
+                                      iswrite);
+            break;
+        }
 
         /*
          * Emulate MMIO.
