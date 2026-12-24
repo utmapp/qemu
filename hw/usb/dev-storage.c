@@ -273,6 +273,15 @@ void usb_msd_command_complete(SCSIRequest *req, size_t resid)
     s->csw.residue = cpu_to_le32(s->data_len);
     s->csw.status = req->status != 0;
 
+    /*
+     * Drop the request before completing the packet: the host controller may
+     * already have the packet for the CSW and submit it from there. With
+     * s->req set, usb_msd_handle_data() would leave that packet waiting for
+     * the end of the command.
+     */
+    scsi_req_unref(req);
+    s->req = NULL;
+
     if (s->packet) {
         if (s->data_len == 0 && s->mode == USB_MSDM_DATAOUT) {
             /* A deferred packet with no write data remaining must be
@@ -300,8 +309,6 @@ void usb_msd_command_complete(SCSIRequest *req, size_t resid)
     } else if (s->data_len == 0) {
         s->mode = USB_MSDM_CSW;
     }
-    scsi_req_unref(req);
-    s->req = NULL;
 }
 
 void usb_msd_request_cancelled(SCSIRequest *req)
