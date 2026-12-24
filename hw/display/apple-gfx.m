@@ -31,6 +31,7 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 
 #import <ParavirtualizedGraphics/ParavirtualizedGraphics.h>
 
@@ -743,6 +744,23 @@ static id<MTLDevice> copy_suitable_metal_device(void)
     return dev;
 }
 
+/*
+ * The macOS 27 SDK does not have PGNewDeviceWithDescriptor() any more, and
+ * its replacement does not exist before macOS 15.2.
+ */
+static id<PGDevice> apple_gfx_new_device(PGDeviceDescriptor *desc)
+{
+    id<PGDevice> (*new_device)(PGDeviceDescriptor *);
+
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150200
+    if (@available(macOS 15.2, *)) {
+        return PGCreateDeviceWithDescriptor(desc);
+    }
+#endif
+    new_device = dlsym(RTLD_DEFAULT, "PGNewDeviceWithDescriptor");
+    return new_device ? new_device(desc) : nil;
+}
+
 bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
                               PGDeviceDescriptor *desc, Error **errp)
 {
@@ -770,7 +788,11 @@ bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
 
     s->cursor_show = true;
 
-    s->pgdev = PGNewDeviceWithDescriptor(desc);
+    s->pgdev = apple_gfx_new_device(desc);
+    if (!s->pgdev) {
+        error_setg(errp, "Failed to create a ParavirtualizedGraphics device");
+        return false;
+    }
 
     disp_desc = apple_gfx_prepare_display_descriptor(s);
     /*
