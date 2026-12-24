@@ -103,8 +103,15 @@ static void dbdma_cmdptr_save(DBDMA_channel *ch)
                     ch->regs[DBDMA_CMDPTR_LO],
                     le16_to_cpu(ch->current.xfer_status),
                     le16_to_cpu(ch->current.res_count));
-    dma_memory_write(&address_space_memory, ch->regs[DBDMA_CMDPTR_LO],
-                     &ch->current, sizeof(dbdma_cmd), MEMTXATTRS_UNSPECIFIED);
+    /*
+     * Only res_count and xfer_status belong to the controller. The guest may
+     * have changed the rest of the descriptor after it was loaded.
+     */
+    dma_memory_write(&address_space_memory,
+                     ch->regs[DBDMA_CMDPTR_LO] + offsetof(dbdma_cmd, res_count),
+                     &ch->current.res_count,
+                     sizeof(dbdma_cmd) - offsetof(dbdma_cmd, res_count),
+                     MEMTXATTRS_UNSPECIFIED);
 }
 
 static void kill_channel(DBDMA_channel *ch)
