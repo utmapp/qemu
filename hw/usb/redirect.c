@@ -142,6 +142,8 @@ struct USBRedirDevice {
     struct usbredirfilter_rule *filter_rules;
     int filter_rules_count;
     int compatible_speedmask;
+    /* A device of unknown speed that is attached at super speed */
+    bool unknown_is_super;
     VMChangeStateEntry *vmstate;
 };
 
@@ -1640,6 +1642,23 @@ static void usbredir_hello(void *priv, struct usb_redir_hello_header *h)
     }
 }
 
+static bool usbredir_has_superspeed_endpoints(USBRedirDevice *dev)
+{
+    int i;
+
+    if (!usbredirparser_peer_has_cap(dev->parser,
+                                     usb_redir_cap_ep_info_max_packet_size)) {
+        return false;
+    }
+    for (i = 0; i < MAX_ENDPOINTS; i++) {
+        if (dev->endpoint[i].type == usb_redir_type_bulk &&
+            dev->endpoint[i].max_packet_size == 1024) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void usbredir_device_connect(void *priv,
     struct usb_redir_device_connect_header *device_connect)
 {
@@ -1651,6 +1670,7 @@ static void usbredir_device_connect(void *priv,
         return;
     }
 
+    dev->unknown_is_super = false;
     switch (device_connect->speed) {
     case usb_redir_speed_low:
         speed = "low speed";
@@ -1672,8 +1692,18 @@ static void usbredir_device_connect(void *priv,
         dev->dev.speed = USB_SPEED_SUPER;
         break;
     default:
-        speed = "unknown speed";
-        dev->dev.speed = USB_SPEED_FULL;
+        /*
+         * SuperSpeedPlus devices are announced like this. Bulk endpoints
+         * have 1024 byte packets from SuperSpeed on only.
+         */
+        dev->unknown_is_super = usbredir_has_superspeed_endpoints(dev);
+        if (dev->unknown_is_super) {
+            speed = "unknown speed (super speed endpoints)";
+            dev->dev.speed = USB_SPEED_SUPER;
+        } else {
+            speed = "unknown speed";
+            dev->dev.speed = USB_SPEED_FULL;
+        }
     }
 
     if (usbredirparser_peer_has_cap(dev->parser,
@@ -2250,7 +2280,8 @@ static int usbredir_post_load(void *priv, int version_id)
         dev->dev.speed = USB_SPEED_SUPER;
         break;
     default:
-        dev->dev.speed = USB_SPEED_FULL;
+        dev->dev.speed = dev->unknown_is_super ? USB_SPEED_SUPER
+                                               : USB_SPEED_FULL;
     }
     dev->dev.speedmask = (1 << dev->dev.speed);
 
@@ -2575,11 +2606,38 @@ static const VMStateDescription usbredir_interface_info_vmstate = {
 
 
 /* And finally the USBRedirDevice vmstate itself */
+static bool usbredir_unknown_is_super_needed(void *priv)
+{
+    USBRedirDevice *dev = priv;
+
+    return dev->unknown_is_super;
+}
+
+static const VMStateDescription usbredir_unknown_is_super_vmstate = {
+    .name = "usb-redir/unknown-is-super",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = usbredir_unknown_is_super_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(unknown_is_super, USBRedirDevice),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static int usbredir_pre_load(void *priv)
+{
+    USBRedirDevice *dev = priv;
+
+    dev->unknown_is_super = false;
+    return 0;
+}
+
 static const VMStateDescription usbredir_vmstate = {
     .name = "usb-redir",
     .version_id = 1,
     .minimum_version_id = 1,
     .pre_save = usbredir_pre_save,
+    .pre_load = usbredir_pre_load,
     .post_load = usbredir_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_USB_DEVICE(dev, USBRedirDevice),
@@ -2608,6 +2666,10 @@ static const VMStateDescription usbredir_vmstate = {
                        usbredir_interface_info_vmstate,
                        struct usb_redir_interface_info_header),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &usbredir_unknown_is_super_vmstate,
+        NULL
     }
 };
 
