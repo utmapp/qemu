@@ -613,6 +613,9 @@ static void dbdma_control_write(DBDMA_channel *ch)
      * logic to ensure all cases are covered.
      */
 
+    /* The device status bits s0-s7 are for conditions of the program */
+    status = (status & ~(mask & DEVSTAT)) | (value & mask & DEVSTAT);
+
     /* Setting RUN will tentatively activate the channel
      */
     if ((mask & RUN) && (value & RUN)) {
