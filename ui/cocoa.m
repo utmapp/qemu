@@ -524,6 +524,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
 - (void)setCursor:(QEMUCursor *)given_cursor
 {
+    CFDataRef data;
     CGDataProviderRef provider;
     CGImageRef image;
 
@@ -536,12 +537,14 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
     cursor_ref(cursor);
 
-    provider = CGDataProviderCreateWithData(
-        NULL,
-        cursor->data,
-        cursor->width * cursor->height * 4,
-        NULL
-    );
+    /*
+     * Core Animation reads the image after this returns, by which time the
+     * guest may have replaced the cursor and freed its pixels: copy them.
+     */
+    data = CFDataCreate(NULL, (const UInt8 *)cursor->data,
+                        cursor->width * cursor->height * 4);
+    provider = CGDataProviderCreateWithCFData(data);
+    CFRelease(data);
 
     image = CGImageCreate(
         cursor->width, //width
