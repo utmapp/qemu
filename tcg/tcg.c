@@ -951,6 +951,13 @@ static const TCGConstraintSet constraint_sets[] = {
 #define C_O2_I4(O1, O2, I1, I2, I3, I4) C_PFX6(c_o2_i4_, O1, O2, I1, I2, I3, I4)
 #define C_N1_O1_I4(O1, O2, I1, I2, I3, I4) C_PFX6(c_n1_o1_i4_, O1, O2, I1, I2, I3, I4)
 
+#ifdef TCG_TARGET_NEED_OOL
+static int tcg_out_ool_finalize(TCGContext *s);
+static TCGReg tcg_reg_alloc(TCGContext *s, TCGRegSet required_regs,
+                            TCGRegSet allocated_regs,
+                            TCGRegSet preferred_regs, bool rev);
+#endif
+
 /*
  * TCGOutOp is the base class for a set of structures that describe how
  * to generate code for a given TCGOpcode.
@@ -1838,7 +1845,7 @@ void tcg_init(size_t tb_size, int splitwx, unsigned max_threads)
  * Allocate TBs right before their corresponding translated code, making
  * sure that TBs and code are on different cache lines.
  */
-TranslationBlock *tcg_tb_alloc(TCGContext *s)
+TranslationBlock *tcg_tb_alloc(TCGContext *s, size_t extra)
 {
     uintptr_t align = qemu_icache_linesize;
     TranslationBlock *tb;
@@ -1852,7 +1859,7 @@ TranslationBlock *tcg_tb_alloc(TCGContext *s)
          * See tcg_region_thread_initial_alloc.
          */
         if (tb) {
-            next = (void *)ROUND_UP((uintptr_t)(tb + 1), align);
+            next = (void *)ROUND_UP((uintptr_t)(tb + 1) + extra, align);
             if (next <= s->code_gen_highwater) {
                 qatomic_set(&s->code_gen_ptr, next);
                 return tb;
@@ -2479,6 +2486,24 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
         return has_type && TCG_TARGET_HAS_bitsel_vec;
     case INDEX_op_cmpsel_vec:
         return has_type && TCG_TARGET_HAS_cmpsel_vec;
+    case INDEX_op_tbl_vec:
+        return type == TCG_TYPE_V128 && TCG_TARGET_HAS_v128
+            && TCG_TARGET_HAS_tbl_vec;
+    case INDEX_op_fop_vec:
+    case INDEX_op_ffma_vec:
+    case INDEX_op_fcvt_vec:
+        return type == TCG_TYPE_V64 && TCG_TARGET_HAS_v64
+            && TCG_TARGET_HAS_fp_vec;
+    case INDEX_op_vfparith_vec:
+        return type == TCG_TYPE_V128 && has_type &&
+               TCG_TARGET_HAS_vfparith_vec;
+    case INDEX_op_qemu_ld_vec:
+    case INDEX_op_qemu_st_vec:
+        return type == TCG_TYPE_V128 && has_type &&
+               TCG_TARGET_HAS_qemu_ldst_vec;
+    case INDEX_op_f32to64_vec:
+    case INDEX_op_f64to32_vec:
+        return type == TCG_TYPE_V64 && has_type && TCG_TARGET_HAS_fcvt_vec;
 
     default:
         if (op < INDEX_op_last_generic) {
@@ -2945,6 +2970,8 @@ void tcg_dump_ops(TCGContext *s, FILE *f, bool have_prefs)
             case INDEX_op_qemu_st:
             case INDEX_op_qemu_ld2:
             case INDEX_op_qemu_st2:
+            case INDEX_op_qemu_ld_vec:
+            case INDEX_op_qemu_st_vec:
                 {
                     const char *s_al, *s_tlb, *s_op, *s_at;
                     MemOpIdx oi = op->args[k++];
@@ -6799,6 +6826,12 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     if (i < 0) {
         return i;
     }
+#ifdef TCG_TARGET_NEED_OOL
+    i = tcg_out_ool_finalize(s);
+    if (i < 0) {
+        return i;
+    }
+#endif
     i = tcg_out_pool_finalize(s);
     if (i < 0) {
         return i;

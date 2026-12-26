@@ -64,6 +64,18 @@ tcg_gen_qemu_st_i128(TCGv_i128 v, TCGv_va a, TCGArg i, MemOp m)
     tcg_gen_qemu_st_chk_i128(v, tcgv_va_temp(a), i, m, TCG_TYPE_VA);
 }
 
+QEMU_ARG_NONNULL static inline void
+tcg_gen_qemu_ld_vec(TCGv_vec v, TCGv_va a, TCGArg i, MemOp m)
+{
+    tcg_gen_qemu_ld_chk_vec(v, tcgv_va_temp(a), i, m, TCG_TYPE_VA);
+}
+
+QEMU_ARG_NONNULL static inline void
+tcg_gen_qemu_st_vec(TCGv_vec v, TCGv_va a, TCGArg i, MemOp m)
+{
+    tcg_gen_qemu_st_chk_vec(v, tcgv_va_temp(a), i, m, TCG_TYPE_VA);
+}
+
 #define DEF_ATOMIC2(N, S)                                               \
     QEMU_ARG_NONNULL static inline void                                 \
     N##_##S(TCGv_##S r, TCGv_va a, TCGv_##S v, TCGArg i, MemOp m)       \

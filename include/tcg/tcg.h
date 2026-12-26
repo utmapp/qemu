@@ -654,7 +654,8 @@ static inline bool tcg_op_buf_full(void)
 /* user-mode: mmap_lock must be held for tcg_malloc_internal. */
 QEMU_RET_ARG_NONNULL void *tcg_malloc_internal(TCGContext *s, int size);
 QEMU_ARG_NONNULL void tcg_pool_reset(TCGContext *s);
-QEMU_ARG_NONNULL TranslationBlock *tcg_tb_alloc(TCGContext *s);
+QEMU_ARG_NONNULL
+TranslationBlock *tcg_tb_alloc(TCGContext *s, size_t extra);
 
 void tcg_region_reset_all(void);
 
@@ -820,6 +821,17 @@ void tcg_gen_call6(void *func, TCGHelperInfo *, TCGTemp *ret,
 void tcg_gen_call7(void *func, TCGHelperInfo *, TCGTemp *ret,
                    TCGTemp *, TCGTemp *, TCGTemp *, TCGTemp *,
                    TCGTemp *, TCGTemp *, TCGTemp *);
+
+/* see tcg_gen_f32to64_vec() and tcg_gen_f64to32_vec() */
+typedef uint64_t (*FCvt32to64Ref)(uint32_t s);
+typedef uint32_t (*FCvt64to32Ref)(uint64_t d);
+
+/* see tcg_gen_vfparith_vec(); the ref function stores r */
+typedef struct VFParithBuf {
+    uint8_t r[16] QEMU_ALIGNED(16);
+    uint8_t a[16], b[16], c[16];
+} VFParithBuf;
+typedef void (*VFParithRef)(void *env, uint32_t desc, VFParithBuf *buf);
 
 QEMU_RET_NONNULL
 TCGOp *tcg_emit_op(TCGOpcode opc, unsigned nargs);

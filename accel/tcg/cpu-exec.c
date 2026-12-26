@@ -24,6 +24,8 @@
 #include "hw/core/cpu.h"
 #include "accel/tcg/cpu-loop.h"
 #include "accel/tcg/cpu-ops.h"
+#include "accel/tcg/handoff.h"
+#include "exec/tcg-handoff-code.h"
 #include "accel/tcg/helper-retaddr.h"
 #include "trace.h"
 #include "disas/disas.h"
@@ -50,6 +52,54 @@
 #if !defined(CONFIG_USER_ONLY)
 #include "accel/tcg/iommu.h"
 #endif
+
+/*
+ * Second-chance jump cache lookup (derived from VirtualIntelMac).  Opt-in
+ * with PVG_TCG_ALTERNATE_LOOKUP=1, the accelerator's alternate-lookup
+ * property or the machine's pvg-alternate-lookup alias.
+ */
+static bool pvg_lookup_alternate;
+
+bool pvg_alternate_lookup_enabled(void)
+{
+    return pvg_lookup_alternate;
+}
+
+CPUJumpCacheAlt *tcg_jmp_cache_alt_new(void)
+{
+    return g_new0(CPUJumpCacheAlt, 1);
+}
+
+/* Caller has stopped all vCPUs before changing the experiment. */
+void pvg_alternate_lookup_set(bool value)
+{
+    CPUState *cpu;
+
+    CPU_FOREACH(cpu) {
+        CPUJumpCache *jc = cpu->tb_jmp_cache;
+
+        if (!jc) {
+            continue;
+        }
+        if (value && !jc->alt) {
+            jc->alt = tcg_jmp_cache_alt_new();
+        }
+        for (unsigned i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+            qatomic_set(&jc->array[i].tb, NULL);
+            if (jc->alt) {
+                qatomic_set(&jc->alt->array[i].tb, NULL);
+            }
+        }
+    }
+    pvg_lookup_alternate = value;
+}
+
+static void __attribute__((constructor)) pvg_init_lookup_alternate(void)
+{
+    const char *value = getenv("PVG_TCG_ALTERNATE_LOOKUP");
+
+    pvg_lookup_alternate = value && !strcmp(value, "1");
+}
 
 /* -icount align implementation. */
 
@@ -242,6 +292,8 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
 
     tb = qatomic_read(&jc->array[hash].tb);
     if (likely(tb &&
+               jc->array[hash].gen == jc->gen &&
+               jc->array[hash].ctx == jc->ctx &&
                jc->array[hash].pc == s.pc &&
                tb->cs_base == s.cs_base &&
                tb->flags == s.flags &&
@@ -249,12 +301,37 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
         goto hit;
     }
 
+    if (unlikely(pvg_lookup_alternate) && jc->alt) {
+        tb = qatomic_read(&jc->alt->array[hash].tb);
+        if (tb &&
+            jc->alt->array[hash].gen == jc->gen &&
+            jc->alt->array[hash].ctx == jc->ctx &&
+            jc->alt->array[hash].pc == s.pc &&
+            tb->cs_base == s.cs_base &&
+            tb->flags == s.flags &&
+            tb_cflags(tb) == s.cflags) {
+            goto publish;
+        }
+    }
+
     tb = tb_htable_lookup(cpu, s);
     if (tb == NULL) {
         return NULL;
     }
 
+publish:
+    if (unlikely(pvg_lookup_alternate) && jc->alt) {
+        /* Keep the displaced primary entry as the second chance. */
+        TranslationBlock *old = qatomic_read(&jc->array[hash].tb);
+
+        jc->alt->array[hash].pc = jc->array[hash].pc;
+        jc->alt->array[hash].gen = jc->array[hash].gen;
+        jc->alt->array[hash].ctx = jc->array[hash].ctx;
+        qatomic_set(&jc->alt->array[hash].tb, old);
+    }
     jc->array[hash].pc = s.pc;
+    jc->array[hash].gen = jc->gen;
+    jc->array[hash].ctx = jc->ctx;
     qatomic_set(&jc->array[hash].tb, tb);
 
 hit:
@@ -550,6 +627,10 @@ static void cpu_exec_longjmp_cleanup(CPUState *cpu)
     assert_no_pages_locked();
 }
 
+#ifndef CONFIG_USER_ONLY
+static bool handoff_code_matches(CPUState *cpu, TranslationBlock *tb, vaddr pc);
+#endif
+
 void cpu_exec_step_atomic(CPUState *cpu)
 {
     TranslationBlock *tb;
@@ -569,6 +650,11 @@ void cpu_exec_step_atomic(CPUState *cpu)
         /* After 1 insn, return and release the exclusive lock. */
         s.cflags |= CF_NO_GOTO_TB | CF_NO_GOTO_PTR |
                     CF_NOIRQ | CF_STEP_ATOMIC | 1;
+#ifndef CONFIG_USER_ONLY
+        if (unlikely(tcg_handoff)) {
+            s.cflags |= CF_HANDOFF_GUARD;
+        }
+#endif
 
         /*
          * No need to check_for_breakpoints here.
@@ -577,11 +663,29 @@ void cpu_exec_step_atomic(CPUState *cpu)
          * Any breakpoint for this insn will have been recognized earlier.
          */
 
+#ifndef CONFIG_USER_ONLY
+ retry_atomic_lookup:
+#endif
         tb = tb_lookup(cpu, s);
+#ifndef CONFIG_USER_ONLY
+        if (unlikely(tb && (s.cflags & CF_HANDOFF_GUARD)) &&
+            !handoff_code_matches(cpu, tb, s.pc)) {
+            tb_phys_invalidate(tb, -1);
+            tb = NULL;
+        }
+#endif
         if (tb == NULL) {
+            bool reused;
             mmap_lock();
-            tb = tb_gen_code(cpu, s);
+            tb = tb_gen_code(cpu, s, &reused);
             mmap_unlock();
+#ifndef CONFIG_USER_ONLY
+            if (unlikely(reused && (s.cflags & CF_HANDOFF_GUARD)) &&
+                !handoff_code_matches(cpu, tb, s.pc)) {
+                tb_phys_invalidate(tb, -1);
+                goto retry_atomic_lookup;
+            }
+#endif
         }
 
         cpu_exec_enter(cpu);
@@ -589,6 +693,12 @@ void cpu_exec_step_atomic(CPUState *cpu)
         trace_exec_tb(tb, s.pc);
         cpu_tb_exec(cpu, tb, &tb_exit);
         cpu_exec_exit(cpu);
+#ifndef CONFIG_USER_ONLY
+        if (tb_exit <= TB_EXIT_IDX1 &&
+            unlikely(tcg_handoff && (tb->cflags & CF_HANDOFF_GUARD))) {
+            tcg_handoff->completed_tb(cpu, tb->icount);
+        }
+#endif
     } else {
         cpu_exec_longjmp_cleanup(cpu);
     }
@@ -772,6 +882,12 @@ void tcg_kick_vcpu_thread(CPUState *cpu)
 
     /* Ensure cpu_exec will see the exit request after TCG has exited.  */
     qatomic_store_release(&cpu->neg.icount_decr.u16.high, -1);
+
+#ifndef CONFIG_USER_ONLY
+    if (unlikely(tcg_handoff)) {
+        tcg_handoff->kick(cpu);
+    }
+#endif
 }
 
 static inline bool icount_exit_request(CPUState *cpu)
@@ -896,8 +1012,20 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
                                     vaddr pc, TranslationBlock **last_tb,
                                     int *tb_exit)
 {
+#ifndef CONFIG_USER_ONLY
+    TranslationBlock *entered_tb = tb;
+#endif
     trace_exec_tb(tb, pc);
     tb = cpu_tb_exec(cpu, tb, tb_exit);
+#ifndef CONFIG_USER_ONLY
+    /* Unchained control flow may return exit_tb(NULL, 0), even after
+     * executing the block. Count the input TB: guarded blocks never chain.
+     * Icount/exit-request returns before entry do not consume the budget. */
+    if (*tb_exit <= TB_EXIT_IDX1 &&
+        unlikely(tcg_handoff && (entered_tb->cflags & CF_HANDOFF_GUARD))) {
+        tcg_handoff->completed_tb(cpu, entered_tb->icount);
+    }
+#endif
     if (*tb_exit != TB_EXIT_REQUESTED) {
         *last_tb = tb;
         return;
@@ -938,6 +1066,37 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
 #endif
 }
 
+#ifndef CONFIG_USER_ONLY
+static bool handoff_code_matches(CPUState *cpu, TranslationBlock *tb, vaddr pc)
+{
+    const TcgHandoffCode *code = tcg_handoff_code(tb);
+    size_t offset = 0;
+
+    if (!code->consistent || code->length != tb->size) {
+        return false;
+    }
+    while (offset < code->length) {
+        void *host;
+        vaddr at = pc + offset;
+        size_t span = MIN(code->length - offset,
+                          TARGET_PAGE_SIZE - (at & ~TARGET_PAGE_MASK));
+
+        /* Use the real executable mapping, including second-page fetch
+         * permissions/faults. Never dereference guest virtual addresses. */
+        if (get_page_addr_code_hostp(cpu_env(cpu), at, &host) == -1 || !host) {
+            return false;
+        }
+        for (size_t i = 0; i < span; i++) {
+            if (qatomic_read((uint8_t *)host + i) != code->bytes[offset + i]) {
+                return false;
+            }
+        }
+        offset += span;
+    }
+    return true;
+}
+#endif
+
 /* main execution loop */
 
 static int __attribute__((noinline))
@@ -954,6 +1113,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             TranslationBlock *tb;
             TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
             s.cflags = cpu->cflags_next_tb;
+            bool exact = s.cflags != -1;
 
             /*
              * When requested, use an exact setting for cflags for the next
@@ -967,19 +1127,77 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             } else {
                 cpu->cflags_next_tb = -1;
             }
+#ifndef CONFIG_USER_ONLY
+            if (unlikely(tcg_handoff)) {
+                bool handoff = false;
+                s.cflags = tcg_handoff->select_cflags(cpu, s.pc, s.flags,
+                                                      s.cflags, exact,
+                                                      &handoff);
+                if (handoff) {
+                    cpu->exception_index = EXCP_HANDOFF;
+                    break;
+                }
+            }
+#else
+            (void)exact;
+#endif
 
             if (check_for_breakpoints(cpu, s.pc, &s.cflags)) {
                 break;
             }
 
+#ifndef CONFIG_USER_ONLY
+ retry_handoff_lookup:
+#endif
             tb = tb_lookup(cpu, s);
+#ifndef CONFIG_USER_ONLY
+            if (unlikely(tb && (s.cflags & CF_HANDOFF_GUARD)) &&
+                !handoff_code_matches(cpu, tb, s.pc)) {
+                /* Engine stores bypass TCG's notdirty path. A decoded-byte
+                 * mismatch invalidates normally, before this TB executes. */
+                tb_phys_invalidate(tb, -1);
+                tb = NULL;
+            }
+#endif
             if (tb == NULL) {
                 CPUJumpCache *jc;
                 uint32_t h;
+                bool reused;
+#ifndef CONFIG_USER_ONLY
+                if (unlikely(tcg_handoff) && s.cflags == curr_cflags(cpu)) {
+                    if (tcg_handoff->want_engine(cpu, s.pc, s.flags)) {
+                        cpu->exception_index = EXCP_HANDOFF;
+                        break;
+                    }
+                    /* Admission can arm guarded TCG on this miss. The
+                     * first block needs the same guard as every later one. */
+                    bool handoff = false;
+                    uint32_t selected = tcg_handoff->select_cflags(
+                        cpu, s.pc, s.flags, s.cflags, exact, &handoff);
+                    if (handoff) {
+                        cpu->exception_index = EXCP_HANDOFF;
+                        break;
+                    }
+                    if (selected != s.cflags) {
+                        s.cflags = selected;
+                        goto retry_handoff_lookup;
+                    }
+                }
+#endif
 
                 mmap_lock();
-                tb = tb_gen_code(cpu, s);
+                tb = tb_gen_code(cpu, s, &reused);
                 mmap_unlock();
+#ifndef CONFIG_USER_ONLY
+                /* Concurrent translation can select an already published
+                 * TB instead of the one just decoded. Guard that exact
+                 * returned block too, before publishing a jump-cache hit. */
+                if (unlikely(reused && (s.cflags & CF_HANDOFF_GUARD)) &&
+                    !handoff_code_matches(cpu, tb, s.pc)) {
+                    tb_phys_invalidate(tb, -1);
+                    goto retry_handoff_lookup;
+                }
+#endif
 
                 /*
                  * We add the TB in the virtual pc hash table
@@ -988,6 +1206,8 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                 h = tb_jmp_cache_hash_func(s.pc);
                 jc = cpu->tb_jmp_cache;
                 jc->array[h].pc = s.pc;
+                jc->array[h].gen = jc->gen;
+                jc->array[h].ctx = jc->ctx;
                 qatomic_set(&jc->array[h].tb, tb);
             }
 
@@ -1084,6 +1304,9 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
     tcg_update_cflags(cpu);
 
     cpu->tb_jmp_cache = g_new0(CPUJumpCache, 1);
+    if (pvg_lookup_alternate) {
+        cpu->tb_jmp_cache->alt = tcg_jmp_cache_alt_new();
+    }
     tlb_init(cpu);
 #ifndef CONFIG_USER_ONLY
     tcg_iommu_init_notifier_list(cpu);
@@ -1101,5 +1324,8 @@ void tcg_exec_unrealizefn(CPUState *cpu)
 #endif /* !CONFIG_USER_ONLY */
 
     tlb_destroy(cpu);
+    if (cpu->tb_jmp_cache->alt) {
+        g_free_rcu(cpu->tb_jmp_cache->alt, rcu);
+    }
     g_free_rcu(cpu->tb_jmp_cache, rcu);
 }

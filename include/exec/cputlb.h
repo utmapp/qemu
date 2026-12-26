@@ -30,6 +30,14 @@
 
 void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length);
 void tlb_reset_dirty_range_all(ram_addr_t start, ram_addr_t length);
+/*
+ * Local PCID context-retention experiment (owner vCPU only).  @key is the
+ * new CR3 including the PCID; @preserve is the CR3 bit 63 hint.
+ */
+void tlb_context_switch(CPUState *cpu, uint64_t key, bool preserve);
+bool tlb_context_jump_cache_enabled(void);
+/* Caller must have stopped all vCPUs before changing this experiment. */
+void tlb_context_jump_cache_set(bool enabled);
 #endif
 
 /**
@@ -150,6 +158,20 @@ void tlb_flush_page_by_mmuidx(CPUState *cpu, vaddr addr,
                               MMUIdxMap idxmap);
 
 /**
+ * tlb_flush_data_pages_by_mmuidx:
+ * @cpu: CPU whose TLB should be flushed
+ * @addr: virtual address of the first page
+ * @npages: number of consecutive pages
+ * @idxmap: bitmap of MMU indexes to flush
+ *
+ * Like tlb_flush_page_by_mmuidx on each page, for a mapping change that
+ * cannot affect instruction fetch (a data-only translation): the TB jump
+ * cache is left alone, and the TLB lock is taken once.
+ */
+void tlb_flush_data_pages_by_mmuidx(CPUState *cpu, vaddr addr, vaddr npages,
+                                    uint16_t idxmap);
+
+/**
  * tlb_flush_page_by_mmuidx_all_cpus_synced:
  * @cpu: Originating CPU of the flush
  * @addr: virtual address of page to be flushed
@@ -241,6 +263,10 @@ static inline void tlb_flush_all_cpus_synced(CPUState *src_cpu)
 }
 static inline void tlb_flush_page_by_mmuidx(CPUState *cpu,
                                             vaddr addr, MMUIdxMap idxmap)
+{
+}
+static inline void tlb_flush_data_pages_by_mmuidx(CPUState *cpu, vaddr addr,
+                                                  vaddr npages, uint16_t idxmap)
 {
 }
 

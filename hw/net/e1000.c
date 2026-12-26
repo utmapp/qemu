@@ -153,10 +153,26 @@ DECLARE_OBJ_CHECKERS(E1000State, E1000BaseClass,
                      E1000, TYPE_E1000_BASE)
 
 
+/*
+ * Marvell 88E1000 / 88E1011S PHY Specific Status Register (0x11) link bits:
+ * bit 10 (0x0400) = Real-Time Link Status, bit 3 (0x0008) = Global/Copper Link.
+ * Early AppleIntel8254XEthernet (Mac OS X 10.4 Tiger, 10.5.0) tests bit 3 in
+ * reportLinkStatus() in addition to MAC STATUS_LU.
+ */
+#define M88E1000_PSSR_LINK_BITS 0x0408
+
+static void
+e1000_link_down_regs(E1000State *s)
+{
+    e1000x_update_regs_on_link_down(s->mac_reg, s->phy_reg);
+    s->phy_reg[M88E1000_PHY_SPEC_STATUS] &= ~M88E1000_PSSR_LINK_BITS;
+}
+
 static void
 e1000_link_up(E1000State *s)
 {
     e1000x_update_regs_on_link_up(s->mac_reg, s->phy_reg);
+    s->phy_reg[M88E1000_PHY_SPEC_STATUS] |= M88E1000_PSSR_LINK_BITS;
 
     /* E1000_STATUS_LU is tested by e1000_can_receive() */
     qemu_flush_queued_packets(qemu_get_queue(s->nic));
@@ -166,6 +182,7 @@ static void
 e1000_autoneg_done(E1000State *s)
 {
     e1000x_update_regs_on_autoneg_done(s->mac_reg, s->phy_reg);
+    s->phy_reg[M88E1000_PHY_SPEC_STATUS] |= M88E1000_PSSR_LINK_BITS;
 
     /* E1000_STATUS_LU is tested by e1000_can_receive() */
     qemu_flush_queued_packets(qemu_get_queue(s->nic));
@@ -192,6 +209,7 @@ set_phy_ctrl(E1000State *s, int index, uint16_t val)
      */
     if (have_autoneg(s) && (val & MII_BMCR_ANRESTART)) {
         e1000x_restart_autoneg(s->mac_reg, s->phy_reg, s->autoneg_timer);
+        s->phy_reg[M88E1000_PHY_SPEC_STATUS] &= ~M88E1000_PSSR_LINK_BITS;
     }
 }
 
@@ -242,7 +260,7 @@ static const uint16_t phy_reg_init[] = {
     [MII_STAT1000] = MII_STAT1000_HALF | MII_STAT1000_FULL |
                      MII_STAT1000_ROK | MII_STAT1000_LOK,
     [M88E1000_PHY_SPEC_CTRL] = 0x360,
-    [M88E1000_PHY_SPEC_STATUS] = 0xac00,
+    [M88E1000_PHY_SPEC_STATUS] = 0xac08,
     [M88E1000_EXT_PHY_SPEC_CTRL] = 0x0d60,
 };
 
@@ -392,7 +410,7 @@ static void e1000_reset_hold(Object *obj, ResetType type)
     memset(&d->tx, 0, sizeof d->tx);
 
     if (qemu_get_queue(d->nic)->link_down) {
-        e1000x_update_regs_on_link_down(d->mac_reg, d->phy_reg);
+        e1000_link_down_regs(d);
     }
 
     e1000x_reset_mac_addr(d->nic, d->mac_reg, macaddr);
@@ -811,11 +829,12 @@ e1000_set_link_status(NetClientState *nc)
     uint32_t old_status = s->mac_reg[STATUS];
 
     if (nc->link_down) {
-        e1000x_update_regs_on_link_down(s->mac_reg, s->phy_reg);
+        e1000_link_down_regs(s);
     } else {
         if (have_autoneg(s) &&
             !(s->phy_reg[MII_BMSR] & MII_BMSR_AN_COMP)) {
             e1000x_restart_autoneg(s->mac_reg, s->phy_reg, s->autoneg_timer);
+            s->phy_reg[M88E1000_PHY_SPEC_STATUS] &= ~M88E1000_PSSR_LINK_BITS;
         } else {
             e1000_link_up(s);
         }

@@ -1835,6 +1835,10 @@ void memory_region_set_log(MemoryRegion *mr, bool log, unsigned client);
 void memory_region_set_dirty(MemoryRegion *mr, hwaddr addr,
                              hwaddr size);
 
+/* As above, and drop the translated code of the range (hybrid engine). */
+void memory_region_invalidate_and_set_dirty(MemoryRegion *mr, hwaddr addr,
+                                            hwaddr length);
+
 /**
  * memory_region_clear_dirty_bitmap - clear dirty bitmap for memory range
  *

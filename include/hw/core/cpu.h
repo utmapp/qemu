@@ -326,6 +326,8 @@ typedef struct CPUTLBCommon {
     size_t full_flush_count;
     size_t part_flush_count;
     size_t elide_flush_count;
+    /* Optional PCID context retention, owned by the software TLB. */
+    struct CPUTLBContextCache *contexts;
 } CPUTLBCommon;
 
 /*
@@ -337,7 +339,8 @@ typedef struct CPUTLBCommon {
 typedef struct CPUTLB {
 #ifdef CONFIG_TCG
     CPUTLBCommon c;
-    CPUTLBDesc d[NB_MMU_MODES];
+    /* Allocated array of NB_MMU_MODES: a context switch can swap it. */
+    CPUTLBDesc *d;
     CPUTLBDescFast f[NB_MMU_MODES];
 #endif
 } CPUTLB;
@@ -1120,6 +1123,9 @@ void free_queued_cpu_work(CPUState *cpu);
  * @cpu: The CPU which work queue to process.
  */
 void process_queued_cpu_work(CPUState *cpu);
+
+/* A non-TCG execution loop must also yield to QEMU's exclusive operations. */
+bool cpu_exclusive_pending(void);
 
 /**
  * cpu_exec_start:

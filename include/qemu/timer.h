@@ -767,6 +767,9 @@ int qemu_timeout_ns_to_ms(int64_t ns);
  */
 int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout);
 
+/* macOS only: use pselect() with nanosecond timeouts in qemu_poll_ns(). */
+extern bool qemu_poll_ns_precise;
+
 /**
  * qemu_soonest_timeout:
  * @timeout1: first timeout in nanoseconds (or -1 for infinite)

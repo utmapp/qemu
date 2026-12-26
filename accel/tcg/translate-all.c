@@ -26,11 +26,15 @@
 #include "exec/mmap-lock.h"
 #include "tb-internal.h"
 #include "exec/tb-flush.h"
+#include "exec/tcg-handoff-code.h"
 #include "qemu/cacheinfo.h"
 #include "qemu/target-info.h"
 #include "exec/log.h"
 #include "exec/icount.h"
 #include "accel/tcg/cpu-loop.h"
+#ifndef CONFIG_USER_ONLY
+#include "tcg-accel-ops.h"
+#endif
 #include "accel/tcg/cpu-ops.h"
 #include "tb-jmp-cache.h"
 #include "tb-hash.h"
@@ -38,6 +42,16 @@
 #include "internal-common.h"
 #include "tcg/perf.h"
 #include "tcg/insn-start-words.h"
+
+#ifndef CONFIG_USER_ONLY
+/* Set per vCPU thread by PVG_TCG_TSO, see tcg-accel-ops-mttcg.c. */
+static __thread bool host_tso_enabled;
+
+void tcg_host_tso_enabled(void)
+{
+    host_tso_enabled = true;
+}
+#endif
 
 TBContext tb_ctx;
 
@@ -259,7 +273,7 @@ static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
 }
 
 /* Called with mmap_lock held for user mode emulation.  */
-TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s, bool *reused)
 {
     CPUArchState *env = cpu_env(cpu);
     TranslationBlock *tb, *existing_tb;
@@ -268,6 +282,8 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     int gen_code_size, search_size, max_insns;
     int64_t ti;
     void *host_pc;
+
+    *reused = false;
 
     assert_memory_lock();
     qemu_thread_jit_write();
@@ -287,7 +303,8 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
 
  buffer_overflow:
     assert_no_pages_locked();
-    tb = tcg_tb_alloc(tcg_ctx);
+    tb = tcg_tb_alloc(tcg_ctx, (s.cflags & CF_HANDOFF_GUARD) ?
+                      sizeof(TcgHandoffCode) : 0);
     if (unlikely(!tb)) {
         /*
          * Flush must be done.  Always exit the cpu loop so that the
@@ -317,8 +334,23 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
 
     tcg_ctx->gen_tb = tb;
     tcg_ctx->guest_mo = cpu->cc->tcg_ops->guest_default_memory_order;
+#ifndef CONFIG_USER_ONLY
+    if (host_tso_enabled) {
+        /*
+         * Hardware supplies the guest's implicit ordering. Do not touch
+         * explicit tcg_gen_mb operations, atomics, or slow-path device
+         * barriers.
+         */
+        tcg_ctx->guest_mo &= ~(TCG_MO_LD_LD | TCG_MO_LD_ST | TCG_MO_ST_ST);
+    }
+#endif
 
  restart_translate:
+    if (s.cflags & CF_HANDOFF_GUARD) {
+        TcgHandoffCode *code = tcg_handoff_code(tb);
+        memset(code, 0, sizeof(*code));
+        code->consistent = true;
+    }
     trace_translate_block(tb, s.pc, tb->tc.ptr);
 
     gen_code_size = setjmp_gen_code(env, tb, s.pc, host_pc, &max_insns, &ti);
@@ -530,10 +562,9 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
 
     /* if the TB already exists, discard what we just translated */
     if (unlikely(existing_tb != tb)) {
-        uintptr_t orig_aligned = (uintptr_t)gen_code_buf;
-
-        orig_aligned -= ROUND_UP(sizeof(*tb), qemu_icache_linesize);
-        qatomic_set(&tcg_ctx->code_gen_ptr, (void *)orig_aligned);
+        *reused = true;
+        /* Also discard any guarded-code metadata preceding gen_code_buf. */
+        qatomic_set(&tcg_ctx->code_gen_ptr, (void *)tb);
         tcg_tb_remove(tb);
         return existing_tb;
     }
@@ -634,7 +665,20 @@ void tcg_flush_jmp_cache(CPUState *cpu)
         return;
     }
 
-    for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
-        qatomic_set(&jc->array[i].tb, NULL);
+    /*
+     * Retire every entry at once.  Only on the (4-billionth) wrap does the
+     * cache have to be walked, so that generation 0 cannot match entries
+     * left behind by an earlier lap of the counter.
+     */
+    if (++jc->gen == 0) {
+        for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+            qatomic_set(&jc->array[i].tb, NULL);
+            jc->array[i].gen = 0;
+            if (jc->alt) {
+                qatomic_set(&jc->alt->array[i].tb, NULL);
+                jc->alt->array[i].gen = 0;
+            }
+        }
+        jc->gen = 1;
     }
 }

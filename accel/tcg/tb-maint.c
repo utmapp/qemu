@@ -907,9 +907,13 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
 
         CPU_FOREACH(cpu) {
             CPUJumpCache *jc = cpu->tb_jmp_cache;
+            CPUJumpCacheAlt *alt = qatomic_read(&jc->alt);
 
             if (qatomic_read(&jc->array[h].tb) == tb) {
                 qatomic_set(&jc->array[h].tb, NULL);
+            }
+            if (alt && qatomic_read(&alt->array[h].tb) == tb) {
+                qatomic_set(&alt->array[h].tb, NULL);
             }
         }
     }
@@ -1208,7 +1212,7 @@ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
  * Called via softmmu_template.h when code areas are written to with
  * iothread mutex not held.
  */
-void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
+bool tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
                                    unsigned len, uintptr_t ra)
 {
     PageDesc *p = page_find(start >> TARGET_PAGE_BITS);
@@ -1221,6 +1225,8 @@ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
                                               start, last, ra);
         page_collection_unlock(pages);
     }
+    /* True when the page has no translated code at all (hybrid engine). */
+    return !p;
 }
 
 #endif /* CONFIG_USER_ONLY */

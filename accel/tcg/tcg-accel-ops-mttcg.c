@@ -24,8 +24,12 @@
  */
 
 #include "qemu/osdep.h"
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include "exec/cpu-common.h"
 #include "system/tcg.h"
+#include "accel/tcg/handoff.h"
 #include "system/replay.h"
 #include "exec/icount.h"
 #include "qemu/main-loop.h"
@@ -36,6 +40,11 @@
 #include "tcg/startup.h"
 #include "tcg-accel-ops.h"
 #include "tcg-accel-ops-mttcg.h"
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <dlfcn.h>
+#include <mach/mach.h>
+#include "hw/core/cpu.h"
+#endif
 
 typedef struct MttcgForceRcuNotifier {
     Notifier notifier;
@@ -71,7 +80,40 @@ static void *mttcg_cpu_thread_fn(void *arg)
     assert(tcg_enabled());
     g_assert(!icount_enabled());
 
+#if defined(__APPLE__) && defined(__aarch64__)
+    /*
+     * PVG_TCG_TSO=1: opt-in and fail closed (derived from VirtualIntelMac).
+     * Every vCPU must enable the kernel-managed thread state before executing
+     * shared translated blocks.  Unlike a raw ACTLR write, the OS restores
+     * this across context switches.  With the host providing x86's implicit
+     * load/store ordering, translation omits the implicit guest barriers.
+     */
+    const char *tso = getenv("PVG_TCG_TSO");
+    if (tso && strcmp(tso, "1") == 0) {
+        if (strcmp(target_name(), "x86_64") && strcmp(target_name(), "i386")) {
+            fprintf(stderr, "TCG hardware TSO experiment requires an x86 target\n");
+            exit(EXIT_FAILURE);
+        }
+        kern_return_t (*enable)(uint32_t) =
+            dlsym(RTLD_DEFAULT, "thread_set_x86_64_compat");
+        kern_return_t result = enable ? enable(1) : KERN_NOT_SUPPORTED;
+        if (result != KERN_SUCCESS) {
+            fprintf(stderr, "TCG hardware TSO unavailable on CPU %d: %d\n",
+                    cpu->cpu_index, result);
+            exit(EXIT_FAILURE);
+        }
+        tcg_host_tso_enabled();
+        fprintf(stderr, "TCG hardware TSO enabled on CPU %d\n", cpu->cpu_index);
+    }
+#endif
+
     rcu_register_thread();
+#ifdef __APPLE__
+    /* The vCPU thread is the emulator's critical path: keep it on the
+     * performance cores instead of letting macOS park it on efficiency
+     * cores whenever the host is busy or the window is in the background. */
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
     force_rcu.notifier.notify = mttcg_force_rcu;
     force_rcu.cpu = cpu;
     rcu_add_force_rcu_notifier(&force_rcu.notifier);
@@ -104,6 +146,9 @@ static void *mttcg_cpu_thread_fn(void *arg)
                  * Usually cpu->halted is set, but may have already been
                  * reset by another thread by the time we arrive here.
                  */
+                break;
+            case EXCP_HANDOFF:
+                tcg_handoff->run(cpu);
                 break;
             case EXCP_ATOMIC:
                 bql_unlock();
