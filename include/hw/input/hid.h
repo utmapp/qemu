@@ -22,6 +22,8 @@ typedef void (*HIDEventFunc)(HIDState *s);
 typedef struct HIDMouseState {
     HIDPointerEvent queue[QUEUE_LENGTH];
     int mouse_grabbed;
+    /* Separate optional migration subsection: preserve the old queue ABI. */
+    int32_t horizontal[QUEUE_LENGTH];
 } HIDMouseState;
 
 typedef struct HIDKeyboardState {
@@ -46,6 +48,30 @@ struct HIDState {
     QEMUTimer *idle_timer;
     HIDEventFunc event;
     QemuInputHandlerState *s;
+    /*
+     * Absolute pointers only: shrink positions about the centre by
+     * 10000 / abs_scale before the guest sees them (0 = off). An installed
+     * Mac OS X 10.4 stretches tablet input by ~1.1775 about the screen
+     * centre, so abs-scale=11775 puts its cursor under the host pointer.
+     */
+    uint32_t abs_scale;
+    /*
+     * Tablets only: the report ends with Digitizer In Range and Tip Pressure
+     * bits; the tip is down while the left button is. tip_down is the tip
+     * state last reported. Like a pen that is put aside, it leaves the range
+     * when it rests: tip_away is set once that was reported, tip_leaving while
+     * it is due, and tip_timer measures the rest.
+     */
+    bool tip_pressure;
+    bool tip_down;
+    bool tip_away;
+    bool tip_leaving;
+    QEMUTimer *tip_timer;
+    /*
+     * Tablets only (VirtualIntelMac's tablet): five buttons (side and extra)
+     * and a horizontal wheel, HID Consumer AC Pan, after the vertical one.
+     */
+    bool extra_controls;
 };
 
 void hid_init(HIDState *hs, int kind, HIDEventFunc event);

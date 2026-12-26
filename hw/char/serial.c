@@ -429,6 +429,10 @@ static void serial_ioport_write(void *opaque, hwaddr addr, uint64_t val,
 
         serial_write_fcr(s, val & 0xC9);
         serial_update_irq(s);
+        if (val & UART_FCR_RFR) {
+            /* There is room again: get what the backend still holds */
+            qemu_chr_fe_accept_input(&s->chr);
+        }
         break;
     case 3:
         {

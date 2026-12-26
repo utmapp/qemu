@@ -43,6 +43,21 @@ struct USBHIDState {
     uint32_t usb_version;
     char *display;
     uint32_t head;
+    uint32_t abs_scale;
+    bool tip_pressure;
+    bool extra_controls;
+    bool apple_ansi;
+    char *apple_layout;
+    USBDesc keyboard_desc[2];
+    /* usb-tablet with extra-controls or tip-pressure: its own descriptors */
+    uint8_t tablet_report[128];
+    uint16_t tablet_report_len;
+    uint8_t tablet_hid[2][9];
+    USBDescOther tablet_other[2];
+    USBDescIface tablet_iface[2];
+    USBDescConfig tablet_conf[2];
+    USBDescDevice tablet_device[2];
+    USBDesc tablet_desc[2];
 };
 
 #define TYPE_USB_HID "usb-hid"
@@ -523,6 +538,49 @@ static const uint8_t qemu_tablet_hid_report_descriptor[] = {
     0xc0,		/* End Collection */
 };
 
+/*
+ * VirtualIntelMac's tablet (extra-controls): a horizontal wheel after the
+ * vertical one. Its five buttons are in the standard descriptor already.
+ */
+static const uint8_t qemu_tablet_hid_pan[] = {
+    0x05, 0x0c,		/*     Usage Page (Consumer) */
+    0x0a, 0x38, 0x02,	/*     Usage (AC Pan) */
+    0x95, 0x01,		/*     Report Count (1), signed 8-bit relative */
+    0x81, 0x06,		/*     Input (Data, Variable, Relative) */
+};
+
+/*
+ * tip-pressure: a Digitizer Tip Pressure byte, as pen tablets have. Mac OS X
+ * up to 10.6 (IOHIDFamily 315) gives an absolute pointer without one a fixed
+ * pressure range, which IOHIPointing scales to 0, so every dragged tablet
+ * point carries no pressure and pressure-aware applications (Photoshop) paint
+ * only the first dab.
+ */
+/*
+ * In Range and Tip Pressure, one bit each. In Range, always set, makes Mac
+ * OS X announce the pen once (a tablet proximity event with its device ID):
+ * apps such as Photoshop ignore the tablet data of a device that never came
+ * into proximity. The pressure is all or nothing (left button), so its
+ * logical range is 0..1: Mac OS X raises the minimum by 15% of the range
+ * (Snow Leopard, subtracting unsigned) or saturates 7.5% at each end
+ * (Mavericks and later), and of a range of 1 both are 0, so both read no
+ * pressure in the air and full pressure down. A wider range left Snow
+ * Leopard with a huge pressure in the air or Mavericks with 15%.
+ */
+static const uint8_t qemu_tablet_hid_pressure[] = {
+    0x05, 0x0d,		/*     Usage Page (Digitizer) */
+    0x09, 0x32,		/*     Usage (In Range) */
+    0x09, 0x30,		/*     Usage (Tip Pressure) */
+    0x15, 0x00,		/*     Logical Minimum (0) */
+    0x25, 0x01,		/*     Logical Maximum (1) */
+    0x75, 0x01,		/*     Report Size (1) */
+    0x95, 0x02,		/*     Report Count (2) */
+    0x81, 0x02,		/*     Input (Data, Variable, Absolute) */
+    0x75, 0x06,		/*     Report Size (6) */
+    0x95, 0x01,		/*     Report Count (1) */
+    0x81, 0x01,		/*     Input (Constant) */
+};
+
 static const uint8_t qemu_keyboard_hid_report_descriptor[] = {
     0x05, 0x01,		/* Usage Page (Generic Desktop) */
     0x09, 0x06,		/* Usage (Keyboard) */
@@ -593,6 +651,9 @@ static void usb_hid_handle_control(USBDevice *dev, USBPacket *p,
                 memcpy(data, qemu_mouse_hid_report_descriptor,
                        sizeof(qemu_mouse_hid_report_descriptor));
                 p->actual_length = sizeof(qemu_mouse_hid_report_descriptor);
+            } else if (hs->kind == HID_TABLET && us->tablet_report_len) {
+                memcpy(data, us->tablet_report, us->tablet_report_len);
+                p->actual_length = us->tablet_report_len;
             } else if (hs->kind == HID_TABLET) {
                 memcpy(data, qemu_tablet_hid_report_descriptor,
                        sizeof(qemu_tablet_hid_report_descriptor));
@@ -720,14 +781,74 @@ static void usb_hid_initfn(USBDevice *dev, int kind,
     usb_desc_init(dev);
     us->intr = usb_ep_get(dev, USB_TOKEN_IN, 1);
     hid_init(&us->hid, kind, usb_hid_changed);
+    us->hid.abs_scale = us->abs_scale;
+    us->hid.tip_pressure = us->tip_pressure;
+    us->hid.extra_controls = us->extra_controls;
     if (us->display && us->hid.s) {
         qemu_input_handler_bind(us->hid.s, us->display, us->head, NULL);
     }
 }
 
+static void usb_tablet_build_desc(USBHIDState *s)
+{
+    const USBDescDevice *devices[2] = { &desc_device_tablet,
+                                        &desc_device_tablet2 };
+    uint8_t *rd = s->tablet_report;
+    size_t l = sizeof(qemu_tablet_hid_report_descriptor) - 2;
+
+    QEMU_BUILD_BUG_ON(sizeof(qemu_tablet_hid_report_descriptor) +
+                      sizeof(qemu_tablet_hid_pan) +
+                      sizeof(qemu_tablet_hid_pressure) >
+                      sizeof(s->tablet_report));
+    /* everything up to the two End Collections */
+    memcpy(rd, qemu_tablet_hid_report_descriptor, l);
+    if (s->extra_controls) {
+        memcpy(rd + l, qemu_tablet_hid_pan, sizeof(qemu_tablet_hid_pan));
+        l += sizeof(qemu_tablet_hid_pan);
+    }
+    if (s->tip_pressure) {
+        memcpy(rd + l, qemu_tablet_hid_pressure,
+               sizeof(qemu_tablet_hid_pressure));
+        l += sizeof(qemu_tablet_hid_pressure);
+    }
+    rd[l++] = 0xc0;		/*   End Collection */
+    rd[l++] = 0xc0;		/* End Collection */
+    s->tablet_report_len = l;
+
+    /* the same device, with the HID descriptor giving the new length */
+    for (unsigned i = 0; i < 2; i++) {
+        const USBDescConfig *conf = &devices[i]->confs[0];
+        const USBDescIface *iface = &conf->ifs[0];
+
+        memcpy(s->tablet_hid[i], iface->descs[0].data, sizeof(s->tablet_hid[i]));
+        s->tablet_hid[i][7] = l & 0xff;
+        s->tablet_hid[i][8] = l >> 8;
+        s->tablet_other[i] = iface->descs[0];
+        s->tablet_other[i].data = s->tablet_hid[i];
+        s->tablet_iface[i] = *iface;
+        s->tablet_iface[i].descs = &s->tablet_other[i];
+        s->tablet_conf[i] = *conf;
+        s->tablet_conf[i].ifs = &s->tablet_iface[i];
+        s->tablet_device[i] = *devices[i];
+        s->tablet_device[i].confs = &s->tablet_conf[i];
+    }
+    s->tablet_desc[0] = desc_tablet;
+    s->tablet_desc[0].full = &s->tablet_device[0];
+    s->tablet_desc[1] = desc_tablet2;
+    s->tablet_desc[1].full = &s->tablet_device[0];
+    s->tablet_desc[1].high = &s->tablet_device[1];
+}
+
 static void usb_tablet_realize(USBDevice *dev, Error **errp)
 {
+    USBHIDState *s = USB_HID(dev);
 
+    if (s->extra_controls || s->tip_pressure) {
+        usb_tablet_build_desc(s);
+        usb_hid_initfn(dev, HID_TABLET, &s->tablet_desc[0],
+                       &s->tablet_desc[1], errp);
+        return;
+    }
     usb_hid_initfn(dev, HID_TABLET, &desc_tablet, &desc_tablet2, errp);
 }
 
@@ -738,6 +859,33 @@ static void usb_mouse_realize(USBDevice *dev, Error **errp)
 
 static void usb_keyboard_realize(USBDevice *dev, Error **errp)
 {
+    /* Ported from VirtualIntelMac 2.2 (MIT, vendor/qemu dev-hid.c). */
+    USBHIDState *s = USB_HID(dev);
+    if (s->apple_ansi || s->apple_layout) {
+        uint16_t product = 0x0220;
+
+        if (s->apple_layout) {
+            if (!strcmp(s->apple_layout, "iso")) {
+                product = 0x0221;
+            } else if (!strcmp(s->apple_layout, "jis")) {
+                product = 0x0222;
+            } else if (strcmp(s->apple_layout, "ansi")) {
+                error_setg(errp, "apple-layout must be ansi, iso or jis");
+                return;
+            }
+        }
+        /* Apple aluminium ANSI/ISO/JIS USB identities. Keep standard HID
+         * reports; the input frontend supplies the corresponding positions. */
+        s->keyboard_desc[0] = desc_keyboard;
+        s->keyboard_desc[1] = desc_keyboard2;
+        for (unsigned i = 0; i < 2; i++) {
+            s->keyboard_desc[i].id.idVendor = 0x05ac;
+            s->keyboard_desc[i].id.idProduct = product;
+        }
+        usb_hid_initfn(dev, HID_KEYBOARD, &s->keyboard_desc[0],
+                       &s->keyboard_desc[1], errp);
+        return;
+    }
     usb_hid_initfn(dev, HID_KEYBOARD, &desc_keyboard, &desc_keyboard2, errp);
 }
 
@@ -797,6 +945,12 @@ static const Property usb_tablet_properties[] = {
         DEFINE_PROP_UINT32("usb_version", USBHIDState, usb_version, 2),
         DEFINE_PROP_STRING("display", USBHIDState, display),
         DEFINE_PROP_UINT32("head", USBHIDState, head, 0),
+        /* 1/10000 units, 0 = off; 11775 for Mac OS X 10.4 (see hid.h) */
+        DEFINE_PROP_UINT32("abs-scale", USBHIDState, abs_scale, 0),
+        /* VirtualIntelMac's tablet: five buttons and a horizontal wheel */
+        DEFINE_PROP_BOOL("extra-controls", USBHIDState, extra_controls, false),
+        /* report the left button as pen tip pressure (see hid.h) */
+        DEFINE_PROP_BOOL("tip-pressure", USBHIDState, tip_pressure, false),
 };
 
 static void usb_tablet_class_initfn(ObjectClass *klass, const void *data)
@@ -842,6 +996,8 @@ static const TypeInfo usb_mouse_info = {
 };
 
 static const Property usb_keyboard_properties[] = {
+        DEFINE_PROP_BOOL("apple-ansi", USBHIDState, apple_ansi, false),
+        DEFINE_PROP_STRING("apple-layout", USBHIDState, apple_layout),
         DEFINE_PROP_UINT32("usb_version", USBHIDState, usb_version, 2),
         DEFINE_PROP_STRING("display", USBHIDState, display),
 };

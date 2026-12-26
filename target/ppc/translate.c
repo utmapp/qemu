@@ -5076,6 +5076,13 @@ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     insn = translator_ldl_end(env, dcbase, pc, mo_endian);
     ctx->base.pc_next = pc += 4;
 
+#if !defined(CONFIG_USER_ONLY)
+    if (insn == 0x00005041 && cpu->host_video) {
+        /* host-video.c: the guest's QuickTime component's call */
+        gen_helper_host_video(tcg_env);
+        ok = true;
+    } else
+#endif
     if (!is_prefix_insn(ctx, insn)) {
         ctx->opcode = insn;
         ok = (decode_insn32(ctx, insn) ||
