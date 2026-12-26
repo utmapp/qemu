@@ -330,6 +330,9 @@ static inline int ger_pack_masks(int pmsk, int ymsk, int xmsk)
     return msk;
 }
 
+typedef struct VFParithBuf VFParithBuf;
+void ppc_vfparith_ref(void *env, uint32_t desc, VFParithBuf *buf);
+
 #ifdef CONFIG_TCG
 #include "accel/tcg/tb-cpu-state.h"
 

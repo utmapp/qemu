@@ -231,4 +231,8 @@ static inline void tcg_gen_extu(TCGTemp *dst, TCGTemp *src)
     tcg_gen_op_tt(INDEX_op_extu_i32_i64, TCG_TYPE_I64, dst, src);
 }
 
+extern FCvt32to64Ref tcg_fcvt_to64_ref;
+extern FCvt64to32Ref tcg_fcvt_to32_ref;
+extern VFParithRef tcg_vfparith_ref;
+
 #endif /* TCG_INTERNAL_H */

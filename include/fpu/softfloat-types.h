@@ -402,6 +402,7 @@ typedef enum __attribute__((__packed__)) {
  */
 
 typedef struct float_status {
+    /* First: target/ppc's inline FP stores these 16 bits. */
     FloatExceptionFlags float_exception_flags : 16;
 
     /*

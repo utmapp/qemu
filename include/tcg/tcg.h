@@ -821,6 +821,17 @@ void tcg_gen_call7(void *func, TCGHelperInfo *, TCGTemp *ret,
                    TCGTemp *, TCGTemp *, TCGTemp *, TCGTemp *,
                    TCGTemp *, TCGTemp *, TCGTemp *);
 
+/* see tcg_gen_f32to64_vec() and tcg_gen_f64to32_vec() */
+typedef uint64_t (*FCvt32to64Ref)(uint32_t s);
+typedef uint32_t (*FCvt64to32Ref)(uint64_t d);
+
+/* see tcg_gen_vfparith_vec(); the ref function stores r */
+typedef struct VFParithBuf {
+    uint8_t r[16] QEMU_ALIGNED(16);
+    uint8_t a[16], b[16], c[16];
+} VFParithBuf;
+typedef void (*VFParithRef)(void *env, uint32_t desc, VFParithBuf *buf);
+
 QEMU_RET_NONNULL
 TCGOp *tcg_emit_op(TCGOpcode opc, unsigned nargs);
 

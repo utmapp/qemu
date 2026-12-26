@@ -340,7 +340,6 @@ static bool trans_STQCX(DisasContext *ctx, arg_STQCX *a)
 static bool do_ldst_multiple(DisasContext *ctx, arg_D *a, bool store)
 {
     TCGv ea;
-    TCGv_i32 reg;
 
     REQUIRE_INSNS_FLAGS(ctx, INTEGER);
 
@@ -352,14 +351,27 @@ static bool do_ldst_multiple(DisasContext *ctx, arg_D *a, bool store)
 
     gen_set_access_type(ctx, ACCESS_INT);
 
-    reg = tcg_constant_i32(a->rt);
     ea = do_ea_calc(ctx, a->ra, tcg_constant_tl(a->si));
 
-    /* Call the appropriate helper function */
-    if (store) {
-        gen_helper_STMW(tcg_env, ea, reg);
-    } else {
-        gen_helper_LMW(tcg_env, ea, reg);
+    /*
+     * Expand inline: each word goes through the TLB fast path instead of a
+     * helper that probes the whole range first.  Apple's and Metrowerks'
+     * compilers emit lmw/stmw in most prologues and epilogues.  A fault
+     * part-way through restarts the instruction with some registers already
+     * loaded, which the architecture allows; the address lives in a
+     * temporary, so rA in the range is harmless.
+     */
+    for (int r = a->rt; r < 32; r++) {
+        if (store) {
+            tcg_gen_qemu_st_tl(cpu_gpr[r], ea, ctx->mem_idx,
+                               DEF_MEMOP(MO_UL));
+        } else {
+            tcg_gen_qemu_ld_tl(cpu_gpr[r], ea, ctx->mem_idx,
+                               DEF_MEMOP(MO_UL));
+        }
+        if (r < 31) {
+            gen_addr_add(ctx, ea, ea, 4);
+        }
     }
 
     return true;
