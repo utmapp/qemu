@@ -712,16 +712,15 @@ static int ohci_service_iso_td(OHCIState *ohci, struct ohci_ed *ed)
         end_addr = next_offset;
     }
 
-    if (start_addr > end_addr) {
-        trace_usb_ohci_iso_td_bad_cc_overrun(start_addr, end_addr);
-        return 1;
-    }
-
-    if ((start_addr & OHCI_PAGE_MASK) != (end_addr & OHCI_PAGE_MASK)) {
+    if ((start_addr & OHCI_PAGE_MASK) == (end_addr & OHCI_PAGE_MASK)) {
+        if (start_addr > end_addr) {
+            trace_usb_ohci_iso_td_bad_cc_overrun(start_addr, end_addr);
+            return 1;
+        }
+        len = end_addr - start_addr + 1;
+    } else {
         len = (end_addr & OHCI_OFFSET_MASK) + 0x1001
             - (start_addr & OHCI_OFFSET_MASK);
-    } else {
-        len = end_addr - start_addr + 1;
     }
     if (len > sizeof(buf)) {
         len = sizeof(buf);
@@ -1224,10 +1223,28 @@ static int ohci_service_ed_list(OHCIState *ohci, uint32_t head)
             }
 
             if (ed_cnt++ > ED_LINK_LIMIT) {
+                /*
+                 * This endpoint's work budget for the frame is used up:
+                 * stop here and pick the list up again next frame. The ED
+                 * write-back below records how far we got, so a
+                 * legitimately long TD queue still drains one budget at a
+                 * time, while a circular TD list still cannot spin forever
+                 * -- which is all this limit exists to prevent.
+                 *
+                 * Do not ohci_die() here: that raises
+                 * HcInterruptStatus.UnrecoverableError, and Mac OS X's
+                 * AppleUSBOHCI answers UE with a software reset
+                 * (HcCommandStatus.HCR) followed by HcControl back to
+                 * Operational WITHOUT rewriting HcHCCA. The reset zeroes
+                 * hcca (as OpenHCI 1.0a says it must), so the controller
+                 * then runs forever servicing address 0 and every device
+                 * on the bus -- keyboard and mouse included -- goes
+                 * permanently dead. A budget overrun is not an
+                 * unrecoverable controller error.
+                 */
                 qemu_log_mask(LOG_GUEST_ERROR,
                               "ohci: Too many endpoint descriptors in loop\n");
-                ohci_die(ohci);
-                return 0;
+                break;
             }
         }
 
