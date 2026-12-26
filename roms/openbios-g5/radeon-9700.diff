@@ -1,0 +1,28 @@
+diff -ru a/drivers/pci_database.c b/drivers/pci_database.c
+--- a/drivers/pci_database.c	2026-12-20 20:54:26
++++ b/drivers/pci_database.c	2026-12-20 20:54:26
+@@ -294,6 +294,13 @@
+         NULL, NULL,
+     },
+     {
++        /* QEMU's ati-radeon-9700 (R300, Radeon 9700 PRO) */
++        PCI_VENDOR_ID_ATI, PCI_DEVICE_ID_ATI_RADEON_ND,
++        NULL, "ATY",      "ATY Radeon", "VGA\0",
++        0, 0, 0,
++        NULL, NULL,
++    },
++    {
+         PCI_VENDOR_ID_QEMU, PCI_DEVICE_ID_QEMU_VGA,
+         NULL, "QEMU,VGA", "QEMU VGA",    "VGA\0",
+         0, 0, 0,
+diff -ru a/include/drivers/pci.h b/include/drivers/pci.h
+--- a/include/drivers/pci.h	2026-12-20 20:54:26
++++ b/include/drivers/pci.h	2026-12-20 20:54:26
+@@ -207,6 +207,7 @@
+ #define PCI_DEVICE_ID_ATI_RADEON_QD      0x5144
+ #define PCI_DEVICE_ID_ATI_RADEON_QY      0x5159
+ #define PCI_DEVICE_ID_ATI_RADEON_NH      0x4e48
++#define PCI_DEVICE_ID_ATI_RADEON_ND      0x4e44
+ 
+ #define PCI_VENDOR_ID_DEC                0x1011
+ #define PCI_DEVICE_ID_DEC_21154          0x0026

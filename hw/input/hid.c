@@ -36,7 +36,9 @@
 #define HID_USAGE_ERROR_UNDEFINED       0x03
 
 /* Indices are QEMU keycodes, values are from HID Usage Table.  Indices
- * above 0x80 are for keys that come after 0xe0 or 0xe1+0x1d or 0xe1+0x9d.  */
+ * above 0x80 are for keys that come after 0xe0 or 0xe1+0x1d or 0xe1+0x9d.
+ * Keep international/keypad/F13-F20 positions in sync with keycodemapdb;
+ * 0xe8/0xe9 are decoder sentinels, not USB usages. */
 static const uint8_t hid_usage_keys[0x100] = {
     0x00, 0x29, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23,
     0x24, 0x25, 0x26, 0x27, 0x2d, 0x2e, 0x2a, 0x2b,
@@ -48,14 +50,14 @@ static const uint8_t hid_usage_keys[0x100] = {
     0xe2, 0x2c, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e,
     0x3f, 0x40, 0x41, 0x42, 0x43, 0x53, 0x47, 0x5f,
     0x60, 0x61, 0x56, 0x5c, 0x5d, 0x5e, 0x57, 0x59,
-    0x5a, 0x5b, 0x62, 0x63, 0x46, 0x00, 0x64, 0x44,
-    0x45, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e,
+    0x5a, 0x5b, 0x62, 0x63, 0x46, 0x6b, 0x64, 0x44,
+    0x45, 0x67, 0x6f, 0x6a, 0x8c, 0x68, 0x69, 0x6a,
     0xe8, 0xe9, 0x71, 0x72, 0x73, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x85, 0x00, 0x00, 0x00, 0x00,
-    0x88, 0x00, 0x00, 0x87, 0x00, 0x00, 0x00, 0x00,
+    0x88, 0x91, 0x90, 0x87, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x8a, 0x00, 0x8b, 0x00, 0x89, 0xe7, 0x65,
 
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x6c, 0x6e, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x58, 0xe4, 0x00, 0x00,
@@ -69,13 +71,13 @@ static const uint8_t hid_usage_keys[0x100] = {
     0x00, 0x00, 0x00, 0xe3, 0xe7, 0x65, 0x66, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x75, 0x00, 0x6d,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 };
 
 bool hid_has_events(HIDState *hs)
 {
-    return hs->n > 0 || hs->idle_pending;
+    return hs->n > 0 || hs->idle_pending || hs->tip_leaving;
 }
 
 static void hid_idle_timer(void *opaque)
@@ -133,13 +135,20 @@ static void hid_pointer_event(DeviceState *dev, QemuConsole *src,
         }
         break;
 
-    case INPUT_EVENT_KIND_ABS:
+    case INPUT_EVENT_KIND_ABS: {
+        int32_t v = evt->abs.value;
+
+        if (hs->abs_scale > 10000) {
+            const int32_t c = (INPUT_EVENT_ABS_MIN + INPUT_EVENT_ABS_MAX) / 2;
+            v = c + (int32_t)(((int64_t)(v - c) * 10000) / hs->abs_scale);
+        }
         if (evt->abs.axis == INPUT_AXIS_X) {
-            e->xdx = evt->abs.value;
+            e->xdx = v;
         } else if (evt->abs.axis == INPUT_AXIS_Y) {
-            e->ydy = evt->abs.value;
+            e->ydy = v;
         }
         break;
+    }
 
     case INPUT_EVENT_KIND_BTN:
         if (evt->btn.down) {
@@ -148,6 +157,12 @@ static void hid_pointer_event(DeviceState *dev, QemuConsole *src,
                 e->dz--;
             } else if (evt->btn.button == INPUT_BUTTON_WHEEL_DOWN) {
                 e->dz++;
+            } else if (hs->extra_controls &&
+                       evt->btn.button == INPUT_BUTTON_WHEEL_LEFT) {
+                hs->ptr.horizontal[(hs->head + hs->n) & QUEUE_MASK]--;
+            } else if (hs->extra_controls &&
+                       evt->btn.button == INPUT_BUTTON_WHEEL_RIGHT) {
+                hs->ptr.horizontal[(hs->head + hs->n) & QUEUE_MASK]++;
             }
         } else {
             e->buttons_state &= ~bmap[evt->btn.button];
@@ -189,6 +204,15 @@ static void hid_pointer_sync(DeviceState *dev)
         if (curr->buttons_state == prev->buttons_state) {
             event_compression = true;
         }
+        /*
+         * A pen stroke starts and ends where the button changed: motion that
+         * follows must not move a change the guest has not read yet.
+         */
+        if (hs->tip_pressure &&
+            hs->ptr.queue[(hs->head + hs->n - 2) & QUEUE_MASK].buttons_state !=
+            prev->buttons_state) {
+            event_compression = false;
+        }
     }
 
     if (event_compression) {
@@ -204,6 +228,9 @@ static void hid_pointer_sync(DeviceState *dev)
         }
         prev->dz += curr->dz;
         curr->dz = 0;
+        hs->ptr.horizontal[(hs->head + hs->n - 1) & QUEUE_MASK] +=
+            hs->ptr.horizontal[(hs->head + hs->n) & QUEUE_MASK];
+        hs->ptr.horizontal[(hs->head + hs->n) & QUEUE_MASK] = 0;
     } else {
         /* prepare next (clear rel, copy abs + btns) */
         if (hs->kind == HID_MOUSE) {
@@ -214,6 +241,7 @@ static void hid_pointer_sync(DeviceState *dev)
             next->ydy = curr->ydy;
         }
         next->dz = 0;
+        hs->ptr.horizontal[(hs->head + hs->n + 1) & QUEUE_MASK] = 0;
         next->buttons_state = curr->buttons_state;
         /* make current guest visible, notify guest */
         hs->n++;
@@ -349,10 +377,48 @@ void hid_pointer_activate(HIDState *hs)
     }
 }
 
+/*
+ * Mac OS X announces a tablet (a proximity event with its device ID) only
+ * when In Range changes, and Photoshop ignores the tablet data of a device
+ * it has not seen come into proximity since it started. So the pen has to
+ * leave the range and come back now and then. Doing that before each press
+ * makes the guest handle a proximity event just as the stroke starts, which
+ * delays the paint; and a pen left hovering makes Photoshop take the strokes
+ * of another mouse for the pen's, without pressure.
+ *
+ * So do as a real pen: after a rest in the air it goes out of range, and it
+ * comes back with the next report, normally a move on the way to the stroke.
+ */
+#define TIP_REST_NS NANOSECONDS_PER_SECOND
+
+static void hid_tip_timer(void *opaque)
+{
+    HIDState *hs = opaque;
+
+    if (!hs->n && !hs->tip_away) {
+        hs->tip_leaving = true;
+        hs->event(hs);
+    }
+}
+
+static void hid_tip_rearm(HIDState *hs, int32_t buttons_state)
+{
+    if (!hs->tip_timer) {
+        hs->tip_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, hid_tip_timer, hs);
+    }
+    if (buttons_state) {
+        timer_del(hs->tip_timer);
+    } else {
+        timer_mod(hs->tip_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TIP_REST_NS);
+    }
+}
+
 int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
 {
-    int dx, dy, dz, l;
+    int dx, dy, dz, horizontal, l;
     int index;
+    bool had_event = hs->n;
     HIDPointerEvent *e;
 
     hs->idle_pending = false;
@@ -375,9 +441,15 @@ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
     }
     dz = int_clamp(e->dz, -127, 127);
     e->dz -= dz;
+    /* Tablet reports have a seventh byte for HID Consumer AC Pan. Do not
+     * consume motion which a short control transfer cannot actually carry. */
+    horizontal = hs->extra_controls && len >= 7 ?
+        int_clamp(hs->ptr.horizontal[index & QUEUE_MASK], -127, 127) : 0;
+    hs->ptr.horizontal[index & QUEUE_MASK] -= horizontal;
 
     if (hs->n &&
         !e->dz &&
+        !hs->ptr.horizontal[index & QUEUE_MASK] &&
         (hs->kind == HID_TABLET || (!e->xdx && !e->ydy))) {
         /* that deals with this event */
         QUEUE_INCR(hs->head);
@@ -421,6 +493,21 @@ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
         }
         if (len > l) {
             buf[l++] = dz;
+        }
+        if (hs->extra_controls && len > l) {
+            buf[l++] = horizontal;
+        }
+        if (hs->tip_pressure && len > l) {
+            /* bit 0: in range, bit 1: tip pressure (left button) */
+            hs->tip_down = e->buttons_state & 0x01;
+            /* motion that came in the meantime keeps the pen in range */
+            hs->tip_away = !had_event && !e->buttons_state &&
+                           (hs->tip_leaving || hs->tip_away);
+            hs->tip_leaving = false;
+            buf[l++] = (hs->tip_away ? 0 : 0x01) | (hs->tip_down ? 0x02 : 0);
+            if (had_event) {
+                hid_tip_rearm(hs, e->buttons_state);
+            }
         }
         break;
 
@@ -489,6 +576,13 @@ void hid_reset(HIDState *hs)
     case HID_MOUSE:
     case HID_TABLET:
         memset(hs->ptr.queue, 0, sizeof(hs->ptr.queue));
+        memset(hs->ptr.horizontal, 0, sizeof(hs->ptr.horizontal));
+        hs->tip_down = false;
+        hs->tip_away = false;
+        hs->tip_leaving = false;
+        if (hs->tip_timer) {
+            timer_del(hs->tip_timer);
+        }
         break;
     }
     hs->head = 0;
@@ -503,6 +597,8 @@ void hid_free(HIDState *hs)
 {
     qemu_input_handler_unregister(hs->s);
     hid_del_idle_timer(hs);
+    timer_free(hs->tip_timer);
+    hs->tip_timer = NULL;
 }
 
 static const QemuInputHandler hid_keyboard_handler = {
@@ -565,6 +661,10 @@ static int hid_post_load(void *opaque, int version_id)
             evt.xdx = 0;
             evt.ydy = 0;
         }
+        s->ptr.horizontal[0] = s->ptr.horizontal[(s->head+s->n) & QUEUE_MASK];
+        for (unsigned i = 1; i < QUEUE_LENGTH; i++) {
+            s->ptr.horizontal[i] = 0;
+        }
         s->ptr.queue[0] = evt;
         s->head = 0;
         s->n = 1;
@@ -585,6 +685,28 @@ static const VMStateDescription vmstate_hid_ptr_queue = {
     }
 };
 
+static bool hid_horizontal_needed(void *opaque)
+{
+    HIDState *s = opaque;
+    for (unsigned i = 0; i < QUEUE_LENGTH; i++) {
+        if (s->ptr.horizontal[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const VMStateDescription vmstate_hid_horizontal = {
+    .name = "HIDPointerDevice/horizontal-scroll",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = hid_horizontal_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_INT32_ARRAY(ptr.horizontal, HIDState, QUEUE_LENGTH),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 const VMStateDescription vmstate_hid_ptr_device = {
     .name = "HIDPointerDevice",
     .version_id = 1,
@@ -598,6 +720,10 @@ const VMStateDescription vmstate_hid_ptr_device = {
         VMSTATE_INT32(protocol, HIDState),
         VMSTATE_UINT8(idle, HIDState),
         VMSTATE_END_OF_LIST(),
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_hid_horizontal,
+        NULL
     }
 };
 

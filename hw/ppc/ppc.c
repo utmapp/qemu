@@ -690,13 +690,11 @@ static void cpu_ppc_tb_stop (CPUPPCState *env)
         tb = cpu_ppc_get_tb(tb_env, vmclk, tb_env->tb_offset);
         /* Get the alternate time base */
         atb = cpu_ppc_get_tb(tb_env, vmclk, tb_env->atb_offset);
-        /* Store the time base value (ie compute the current offset) */
-        cpu_ppc_store_tb(tb_env, vmclk, &tb_env->tb_offset, tb);
-        /* Store the alternate time base value (compute the current offset) */
-        cpu_ppc_store_tb(tb_env, vmclk, &tb_env->atb_offset, atb);
         /* Set the time base frequency to zero */
         tb_env->tb_freq = 0;
-        /* Now, the time bases are frozen to tb_offset / atb_offset value */
+        /* With no frequency the offsets hold the frozen time base values */
+        cpu_ppc_store_tb(tb_env, vmclk, &tb_env->tb_offset, tb);
+        cpu_ppc_store_tb(tb_env, vmclk, &tb_env->atb_offset, atb);
     }
 }
 
@@ -845,6 +843,24 @@ static inline void cpu_ppc_hdecr_lower(PowerPCCPU *cpu)
     ppc_set_irq(cpu, PPC_INTERRUPT_HDECR, 0);
 }
 
+/*
+ * Fire the decrementer timer no later than decr_cap_ns (0 = off). An idle
+ * Mac OS X CPU must take some interrupt within 250 ms of a pmap_unnest()
+ * signal, and Tiger leaves timers on secondaries unarmed until all CPUs are
+ * up. Mac OS X re-arms on an early decrementer; the DEC value is unchanged.
+ */
+static int64_t ppc_decr_cap(PowerPCCPU *cpu, QEMUTimer *timer, int64_t now,
+                            int64_t expire)
+{
+    int64_t cap_ns = cpu->env.tb_env->decr_cap_ns;
+
+    if (cap_ns > 0 && timer == cpu->env.tb_env->decr_timer &&
+        expire - now > cap_ns) {
+        return now + cap_ns;
+    }
+    return expire;
+}
+
 static void __cpu_ppc_store_decr(PowerPCCPU *cpu, int64_t now, uint64_t *nextp,
                                  QEMUTimer *timer,
                                  void (*raise_excp)(void *),
@@ -898,7 +914,8 @@ static void __cpu_ppc_store_decr(PowerPCCPU *cpu, int64_t now, uint64_t *nextp,
     }
 
     /* Adjust timer */
-    timer_mod(timer, tb_to_ns_round_up(tb_env->decr_freq, next));
+    timer_mod(timer, ppc_decr_cap(cpu, timer, now,
+                                  tb_to_ns_round_up(tb_env->decr_freq, next)));
 }
 
 static inline void _cpu_ppc_store_decr(PowerPCCPU *cpu, int64_t now,

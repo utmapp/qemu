@@ -139,13 +139,18 @@ config MAC_NEWWORLD
     default y
     depends on PPC
     imply PCI_DEVICES
+    imply PPC_MAC_GPU
     imply SUNGEM
     imply TEST_DEVICES
     imply USB_OHCI_PCI
+    imply USB_EHCI_PCI
     select ADB
     select MACIO
     select MACIO_GPIO
+    select IDE_K2_SATA
     select MAC_PMU
+    select KEYWEST_I2C
+    select TAS3004
     select UNIN_PCI
     select FW_CFG_PPC
     select SCREAMER

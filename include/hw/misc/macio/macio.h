@@ -32,6 +32,8 @@
 #include "hw/intc/heathrow_pic.h"
 #include "hw/misc/macio/cuda.h"
 #include "hw/misc/macio/gpio.h"
+#include "hw/misc/macio/k2_sound.h"
+#include "hw/misc/macio/keywest_i2c.h"
 #include "hw/misc/macio/pmu.h"
 #include "hw/nvram/mac_nvram.h"
 #include "hw/ppc/mac_dbdma.h"
@@ -56,6 +58,9 @@
 #define NEWWORLD_PMU_IRQ       0x19
 #define NEWWORLD_ESCCB_IRQ     0x24
 #define NEWWORLD_ESCCA_IRQ     0x25
+#define K2_ESCCB_IRQ           0x17
+#define K2_ESCCA_IRQ           0x16
+#define K2_I2C_IRQ             0x1a
 #define NEWWORLD_IDE0_IRQ      0xd
 #define NEWWORLD_IDE0_DMA_IRQ  0x2
 #define NEWWORLD_IDE1_IRQ      0xe
@@ -105,6 +110,26 @@ struct MACIOIDEState {
 void macio_ide_init_drives(MACIOIDEState *ide, DriveInfo **hd_table);
 void macio_ide_register_dma(MACIOIDEState *ide);
 
+/* K2 ATA-100: a PCI function with its own DBDMA channel */
+#define TYPE_K2_UATA "k2-uata"
+/* The K2 ATA-100's DMA interrupt, on an MPIC input of its own */
+#define K2_UATA_DMA_IRQ 0x0d
+OBJECT_DECLARE_SIMPLE_TYPE(K2UATAState, K2_UATA)
+
+struct K2UATAState {
+    PCIDevice parent_obj;
+
+    MemoryRegion bar;
+    MemoryRegion fcr_mem;
+    uint32_t fcr;
+    bool irq_level[2];          /* DMA, IDE */
+    qemu_irq dma_irq;           /* separate MPIC source for the DMA interrupt */
+    DBDMAState dbdma;
+    MACIOIDEState ide;
+};
+
+void k2_uata_init_drives(K2UATAState *s, DriveInfo **hd_table);
+
 #define TYPE_MACIO "macio"
 OBJECT_DECLARE_SIMPLE_TYPE(MacIOState, MACIO)
 
@@ -147,10 +172,13 @@ struct NewWorldMacIOState {
 
     bool has_pmu;
     bool has_adb;
+    bool k2;
     OpenPICState pic;
 
     MACIOIDEState ide[2];
     MacIOGPIOState gpio;
+    KeyWestI2CState i2c;             /* K2 only */
+    K2SoundState sound;
 };
 
 #endif /* MACIO_H */

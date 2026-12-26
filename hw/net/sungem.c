@@ -12,6 +12,7 @@
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
 #include "qemu/module.h"
 #include "net/net.h"
 #include "net/eth.h"
@@ -228,12 +229,18 @@ struct SunGEMState {
     /* Cache some useful things */
     uint32_t rx_mask;
     uint32_t tx_mask;
+    bool rx_kicked;
 
     /* Current tx packet */
     uint8_t tx_data[MAX_PACKET_SIZE];
     uint32_t tx_size;
     uint64_t tx_first_ctl;
+
+    QEMUTimer *tx_timer;
 };
+
+/* A kick is sent after this, not within the register write */
+#define SUNGEM_TX_DELAY_NS  100000
 
 
 static void sungem_eval_irq(SunGEMState *s)
@@ -371,14 +378,13 @@ static void sungem_process_tx_desc(SunGEMState *s, struct gem_txd *desc)
     }
 }
 
-static void sungem_tx_kick(SunGEMState *s)
+static void sungem_tx_kick(void *opaque)
 {
+    SunGEMState *s = opaque;
     PCIDevice *d = PCI_DEVICE(s);
     uint32_t comp, kick;
     uint32_t txdma_cfg, txmac_cfg, ints;
     uint64_t dbase;
-
-    trace_sungem_tx_kick();
 
     /* Check that both TX MAC and TX DMA are enabled. We don't
      * handle DMA-less direct FIFO operations (we don't emulate
@@ -440,9 +446,13 @@ static void sungem_tx_kick(SunGEMState *s)
     sungem_update_status(s, GREG_STAT_TXALL, true);
 }
 
+/*
+ * The device stops one short of kick, so the two meet only when the driver
+ * posts the whole ring. Nothing is posted until the first kick after a reset.
+ */
 static bool sungem_rx_full(SunGEMState *s, uint32_t kick, uint32_t done)
 {
-    return kick == ((done + 1) & s->rx_mask);
+    return !s->rx_kicked || (kick & s->rx_mask) == ((done + 1) & s->rx_mask);
 }
 
 static bool sungem_can_receive(NetClientState *nc)
@@ -706,6 +716,7 @@ static void sungem_reset_rx(SunGEMState *s)
     s->rxdmaregs[RXDMA_FSZ >> 2] = 0x140;
     s->rxdmaregs[RXDMA_DONE >> 2] = 0;
     s->rxdmaregs[RXDMA_KICK >> 2] = 0;
+    s->rx_kicked = false;
     s->rxdmaregs[RXDMA_CFG >> 2] = 0x1000010;
     s->rxdmaregs[RXDMA_PTHRESH >> 2] = 0xf8;
     s->rxdmaregs[RXDMA_BLANK >> 2] = 0;
@@ -728,6 +739,7 @@ static void sungem_reset_tx(SunGEMState *s)
 
     s->tx_size = 0;
     s->tx_first_ctl = 0;
+    timer_del(s->tx_timer);
 }
 
 static void sungem_reset_all(SunGEMState *s, bool pci_reset)
@@ -879,6 +891,8 @@ static void sungem_mmio_greg_write(void *opaque, hwaddr addr, uint64_t val,
         case GREG_SWRST_RXRST | GREG_SWRST_TXRST:
             sungem_reset_all(s, false);
         }
+        /* The reset bits clear themselves when the reset is done */
+        s->gregs[GREG_SWRST >> 2] &= ~(GREG_SWRST_TXRST | GREG_SWRST_RXRST);
         break;
     }
 }
@@ -963,7 +977,11 @@ static void sungem_mmio_txdma_write(void *opaque, hwaddr addr, uint64_t val,
     /* Post write action */
     switch (addr) {
     case TXDMA_KICK:
-        sungem_tx_kick(s);
+        trace_sungem_tx_kick();
+        if (!timer_pending(s->tx_timer)) {
+            timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      SUNGEM_TX_DELAY_NS);
+        }
         break;
     case TXDMA_CFG:
         sungem_update_masks(s);
@@ -1033,6 +1051,10 @@ static void sungem_mmio_rxdma_write(void *opaque, hwaddr addr, uint64_t val,
     switch (addr) {
     case RXDMA_KICK:
         trace_sungem_rx_kick(val);
+        s->rx_kicked = true;
+        if (sungem_can_receive(qemu_get_queue(s->nic))) {
+            qemu_flush_queued_packets(qemu_get_queue(s->nic));
+        }
         break;
     case RXDMA_CFG:
         sungem_update_masks(s);
@@ -1333,6 +1355,7 @@ static void sungem_uninit(PCIDevice *dev)
     SunGEMState *s = SUNGEM(dev);
 
     qemu_del_nic(s->nic);
+    timer_free(s->tx_timer);
 }
 
 static NetClientInfo net_sungem_info = {
@@ -1350,6 +1373,7 @@ static void sungem_realize(PCIDevice *pci_dev, Error **errp)
     uint8_t *pci_conf;
 
     pci_conf = pci_dev->config;
+    s->tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sungem_tx_kick, s);
 
     pci_set_word(pci_conf + PCI_STATUS,
                  PCI_STATUS_FAST_BACK |
@@ -1429,10 +1453,22 @@ static const Property sungem_properties[] = {
     DEFINE_PROP_UINT32("phy_addr", SunGEMState, phy_addr, 0),
 };
 
+static int sungem_post_load(void *opaque, int version_id)
+{
+    SunGEMState *s = opaque;
+
+    s->rx_kicked = true;
+    if (s->txdmaregs[TXDMA_KICK >> 2] != s->txdmaregs[TXDMA_TXDONE >> 2]) {
+        timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_sungem = {
     .name = "sungem",
     .version_id = 0,
     .minimum_version_id = 0,
+    .post_load = sungem_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_PCI_DEVICE(pdev, SunGEMState),
         VMSTATE_MACADDR(conf.macaddr, SunGEMState),

@@ -31,6 +31,7 @@ struct ppc_tb_t {
     uint64_t decr_next;    /* Tick for next decr interrupt    */
     uint32_t decr_freq;    /* decrementer frequency           */
     QEMUTimer *decr_timer;
+    int64_t decr_cap_ns;   /* fire decr timer no later than this, 0 = off */
     /* Hypervisor decrementer management */
     uint64_t hdecr_next;    /* Tick for next hdecr interrupt  */
     QEMUTimer *hdecr_timer;
@@ -114,6 +115,8 @@ enum {
 #define FW_CFG_PPC_BUSFREQ      (FW_CFG_ARCH_LOCAL + 0x09)
 #define FW_CFG_PPC_NVRAM_FLAT   (FW_CFG_ARCH_LOCAL + 0x0a)
 #define FW_CFG_PPC_VIACONFIG    (FW_CFG_ARCH_LOCAL + 0x0b)
+/* RAM mapped at 4 GiB */
+#define FW_CFG_PPC_HIGH_RAM_SIZE (FW_CFG_ARCH_LOCAL + 0x0c)
 
 #define PPC_SERIAL_MM_BAUDBASE 399193
 

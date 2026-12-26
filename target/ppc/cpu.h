@@ -1531,6 +1531,8 @@ struct ArchCPU {
     void *machine_data;
     int32_t node_id; /* NUMA node this CPU belongs to */
     PPCHash64Options *hash64_opts;
+    /* translate host-video.h's PTA_INSN (set by mac99's host-video) */
+    bool host_video;
     bool rtas_stopped_state;
 
     /* Those resources are used only during code translation */
@@ -1649,6 +1651,7 @@ int ppc32_cpu_write_elf32_note(WriteCoreDumpFunction f, CPUState *cs,
                                int cpuid, DumpState *s);
 #ifndef CONFIG_USER_ONLY
 void ppc_maybe_interrupt(CPUPPCState *env);
+bool ppc_970_nap_wakeup(CPUPPCState *env);
 void ppc_cpu_do_interrupt(CPUState *cpu);
 bool ppc_cpu_exec_interrupt(CPUState *cpu, int int_req);
 void ppc_cpu_do_system_reset(CPUState *cs);

@@ -96,6 +96,12 @@ static void pmu_one_sec_timer(void *opaque)
     trace_pmu_one_sec_timer();
 
     s->intbits |= PMU_INT_TICK;
+    if (s->case_opening && (s->intmask & PMU_INT_ENVIRONMENT)) {
+        /* The guest has seen the case closed and listens: open it. */
+        s->case_opening = false;
+        s->case_closed = false;
+        s->intbits |= PMU_INT_ENVIRONMENT;
+    }
     pmu_update_extirq(s);
     s->one_sec_target += 1000;
 
@@ -127,8 +133,12 @@ static void pmu_cmd_int_ack(PMUState *s,
         s->adb_reply_size = 0;
     } else {
         out_data[0] = s->intbits;
-        s->intbits = 0;
         *out_len = 1;
+        if (s->intbits & PMU_INT_ENVIRONMENT) {
+            out_data[1] = s->case_closed ? PMU_ENV_LID_CLOSED : 0;
+            *out_len = 2;
+        }
+        s->intbits = 0;
     }
 
     pmu_update_extirq(s);
@@ -394,11 +404,14 @@ static void pmu_cmd_get_cover(PMUState *s,
                               const uint8_t *in_data, uint8_t in_len,
                               uint8_t *out_data, uint8_t *out_len)
 {
-    /* Not 100% sure here, will have to check what a real Mac
+    /*
+     * Not 100% sure here, will have to check what a real Mac
      * returns other than byte 0 bit 0 is LID closed on laptops
+     * (case closed on desktops)
      */
     *out_len = 1;
-    *out_data = 0x00;
+    *out_data = s->case_closed ? PMU_ENV_LID_CLOSED : 0;
+    s->case_opening = s->case_closed;
 }
 
 static void pmu_cmd_download_status(PMUState *s,
@@ -675,6 +688,25 @@ static const VMStateDescription vmstate_pmu_adb = {
     }
 };
 
+static bool pmu_case_state_needed(void *opaque)
+{
+    PMUState *s = opaque;
+
+    return s->case_open;
+}
+
+static const VMStateDescription vmstate_pmu_case = {
+    .name = "pmu/case",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = pmu_case_state_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(case_closed, PMUState),
+        VMSTATE_BOOL(case_opening, PMUState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_pmu = {
     .name = "pmu",
     .version_id = 1,
@@ -700,6 +732,7 @@ static const VMStateDescription vmstate_pmu = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_pmu_adb,
+        &vmstate_pmu_case,
         NULL
     }
 };
@@ -711,6 +744,8 @@ static void pmu_reset(DeviceState *dev)
     /* OpenBIOS needs to do this? MacOS 9 needs it */
     s->intmask = PMU_INT_ADB | PMU_INT_TICK;
     s->intbits = 0;
+    s->case_closed = s->case_open;
+    s->case_opening = false;
 
     s->cmd_state = pmu_state_idle;
 }
@@ -762,6 +797,13 @@ static void pmu_init(Object *obj)
 
 static const Property pmu_properties[] = {
     DEFINE_PROP_BOOL("has-adb", PMUState, has_adb, true),
+    /*
+     * Open the case once the guest watches it.  Mac OS X refuses to sleep
+     * then, on models whose power features say so (prim-info, bit 13 of
+     * the fifth cell); its driver acts on the change, not on the state it
+     * finds at startup.  Turning the display off is not affected.
+     */
+    DEFINE_PROP_BOOL("case-open", PMUState, case_open, false),
 };
 
 static void pmu_class_init(ObjectClass *oc, const void *data)

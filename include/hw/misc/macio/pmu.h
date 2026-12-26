@@ -214,6 +214,11 @@ struct PMUState {
     uint8_t intbits;
     uint8_t intmask;
 
+    /* Case (lid) switch */
+    bool case_open;         /* property: open it after the guest's first look */
+    bool case_closed;       /* what the switch says now */
+    bool case_opening;      /* the guest has seen it closed */
+
     /* ADB */
     bool has_adb;
     ADBBusState adb_bus;

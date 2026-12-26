@@ -51,6 +51,13 @@ ppc_system_ss.add(when: 'CONFIG_TCG', if_true: files(
 ), if_false: files(
   'tcg-stub.c',
 ))
+ppc_system_ss.add(when: 'CONFIG_TCG', if_true: files('host-video.c'))
+if host_os == 'darwin'
+  # host-video.c's decoder (mac99 host-video)
+  ppc_vt = dependency('appleframeworks',
+                      modules: ['VideoToolbox', 'CoreMedia', 'CoreVideo', 'CoreFoundation'])
+  ppc_system_ss.add(when: 'CONFIG_TCG', if_true: [files('host-video-vt.c'), ppc_vt])
+endif
 ppc_system_ss.add(when: 'CONFIG_KVM', if_true: files('kvm.c'))
 
 ppc_system_ss.add(when: 'TARGET_PPC64', if_true: files(
