@@ -180,7 +180,7 @@ static PGIOSurfaceHostDevice *apple_gfx_prepare_iosurface_host_device(
     AppleGFXMMIOState *s)
 {
     PGIOSurfaceHostDeviceDescriptor *iosfc_desc =
-        [PGIOSurfaceHostDeviceDescriptor new];
+        [NSClassFromString(@"PGIOSurfaceHostDeviceDescriptor") new];
     PGIOSurfaceHostDevice *iosfc_host_dev;
 
     iosfc_desc.mapMemory =
@@ -205,7 +205,8 @@ static PGIOSurfaceHostDevice *apple_gfx_prepare_iosurface_host_device(
     };
 
     iosfc_host_dev =
-        [[PGIOSurfaceHostDevice alloc] initWithDescriptor:iosfc_desc];
+        [(PGIOSurfaceHostDevice *)[NSClassFromString(@"PGIOSurfaceHostDevice") alloc]
+            initWithDescriptor:iosfc_desc];
     [iosfc_desc release];
     return iosfc_host_dev;
 }
@@ -214,7 +215,7 @@ static void apple_gfx_mmio_realize(DeviceState *dev, Error **errp)
 {
     @autoreleasepool {
         AppleGFXMMIOState *s = APPLE_GFX_MMIO(dev);
-        PGDeviceDescriptor *desc = [PGDeviceDescriptor new];
+        PGDeviceDescriptor *desc = [NSClassFromString(@"PGDeviceDescriptor") new];
 
         desc.raiseInterrupt = ^(uint32_t vector) {
             trace_apple_gfx_raise_irq(vector);

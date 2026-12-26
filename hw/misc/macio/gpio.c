@@ -40,6 +40,22 @@ enum MacioGPIORegisterBits {
     OUT_ENABLE = 4,
 };
 
+/*
+ * Soft-reset register of CPU n, 0 for none. KeyLargo has four soft-reset
+ * lines. On K2, CPU0-3 use 0x71-0x74 and CPU4 and up 0x89 onwards, from
+ * the pins the Quad G5 (PowerMac11,2) uses for its CPU0-3; the guest finds
+ * them through the cpu nodes' soft-reset.
+ */
+static uint8_t macio_gpio_cpu_reset(MacIOGPIOState *s, int n)
+{
+    static const uint8_t keylargo_cpu_reset[] = { 0x5b, 0x5c, 0x67, 0x68 };
+
+    if (!s->k2) {
+        return n < ARRAY_SIZE(keylargo_cpu_reset) ? keylargo_cpu_reset[n] : 0;
+    }
+    return n < 4 ? 0x71 + n : 0x85 + n;
+}
+
 void macio_set_gpio(MacIOGPIOState *s, uint32_t gpio, bool state)
 {
     uint8_t new_reg;
@@ -101,7 +117,8 @@ static void macio_gpio_write(void *opaque, hwaddr addr, uint64_t value,
                              unsigned size)
 {
     MacIOGPIOState *s = opaque;
-    uint8_t ibit;
+    uint8_t ibit, reset;
+    int n;
 
     trace_macio_gpio_write(addr, value);
 
@@ -111,7 +128,7 @@ static void macio_gpio_write(void *opaque, hwaddr addr, uint64_t value,
     }
 
     addr -= 8;
-    if (addr < 36) {
+    if (addr < MACIO_GPIO_NB_REGS) {
         value &= ~IN_DATA;
 
         if (value & OUT_ENABLE) {
@@ -121,6 +138,18 @@ static void macio_gpio_write(void *opaque, hwaddr addr, uint64_t value,
         }
 
         s->gpio_regs[addr] = value | ibit;
+
+        /*
+         * A secondary CPU's soft-reset line, driven low to hold it in
+         * reset. Pins of absent CPUs carry other functions.
+         */
+        for (n = 1; n < MIN(s->nb_cpus, MACIO_GPIO_MAX_CPUS); n++) {
+            reset = macio_gpio_cpu_reset(s, n);
+            if (reset && addr == reset - MACIO_GPIO_EXTINT_0) {
+                qemu_set_irq(s->cpu_reset[n], (value & OUT_ENABLE) &&
+                                              !(value & OUT_DATA));
+            }
+        }
     }
 }
 
@@ -135,7 +164,7 @@ static uint64_t macio_gpio_read(void *opaque, hwaddr addr, unsigned size)
     } else {
         addr -= 8;
 
-        if (addr < 36) {
+        if (addr < MACIO_GPIO_NB_REGS) {
             val = s->gpio_regs[addr];
         }
     }
@@ -160,22 +189,29 @@ static void macio_gpio_init(Object *obj)
     MacIOGPIOState *s = MACIO_GPIO(obj);
     int i;
 
-    for (i = 0; i < 10; i++) {
+    for (i = 0; i < ARRAY_SIZE(s->gpio_extirqs); i++) {
         sysbus_init_irq(sbd, &s->gpio_extirqs[i]);
     }
+    qdev_init_gpio_out_named(DEVICE(obj), s->cpu_reset, "cpu-reset",
+                             MACIO_GPIO_MAX_CPUS);
 
     memory_region_init_io(&s->gpiomem, OBJECT(s), &macio_gpio_ops, obj,
-                          "gpio", 0x30);
+                          "gpio", 8 + MACIO_GPIO_NB_REGS);
     sysbus_init_mmio(sbd, &s->gpiomem);
 }
 
+static const Property macio_gpio_properties[] = {
+    DEFINE_PROP_UINT32("nb-cpus", MacIOGPIOState, nb_cpus, 1),
+    DEFINE_PROP_BOOL("k2", MacIOGPIOState, k2, false),
+};
+
 static const VMStateDescription vmstate_macio_gpio = {
     .name = "macio_gpio",
-    .version_id = 0,
-    .minimum_version_id = 0,
+    .version_id = 1,
+    .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8_ARRAY(gpio_levels, MacIOGPIOState, 8),
-        VMSTATE_UINT8_ARRAY(gpio_regs, MacIOGPIOState, 36),
+        VMSTATE_UINT8_ARRAY(gpio_regs, MacIOGPIOState, MACIO_GPIO_NB_REGS),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -186,6 +222,7 @@ static void macio_gpio_reset(DeviceState *dev)
 
     /* GPIO 1 is up by default */
     macio_set_gpio(s, 1, true);
+
 }
 
 static void macio_gpio_nmi(NMIState *n)
@@ -201,6 +238,7 @@ static void macio_gpio_class_init(ObjectClass *oc, const void *data)
 
     device_class_set_legacy_reset(dc, macio_gpio_reset);
     dc->vmsd = &vmstate_macio_gpio;
+    device_class_set_props(dc, macio_gpio_properties);
     nc->raise_nmi = macio_gpio_nmi;
 }
 

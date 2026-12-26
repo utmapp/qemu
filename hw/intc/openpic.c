@@ -76,7 +76,7 @@ static int get_current_cpu(void);
 #define OPENPIC_SRC_REG_START        0x10000
 #define OPENPIC_SRC_REG_SIZE         (OPENPIC_MAX_SRC * 0x20)
 #define OPENPIC_CPU_REG_START        0x20000
-#define OPENPIC_CPU_REG_SIZE         0x100 + ((MAX_CPU - 1) * 0x1000)
+#define OPENPIC_CPU_REG_SIZE         (MAX_CPU * 0x1000)
 
 static FslMpicInfo fsl_mpic_20 = {
     .max_ext = 12,
@@ -174,6 +174,57 @@ static uint32_t openpic_cpu_read_internal(void *opaque, hwaddr addr,
                                           int idx);
 static void openpic_cpu_write_internal(void *opaque, hwaddr addr,
                                        uint32_t val, int idx);
+
+static void openpic_set_irq(void *opaque, int n_IRQ, int level);
+
+/*
+ * KeyLargo/K2 MPIC with an IPI channel per CPU ("ipi-alias"), for more
+ * than four CPUs. Apple's AppleMPIC signals CPU n on channel n and places
+ * channel n's registers past channel 3's, with nothing but the value to
+ * tell them from the registers already there:
+ *
+ *   vector/priority  0x10A0 + 0x10 * n: 4 is SPVE, 5 TFRR, 6 and up the
+ *                    timers, which this MPIC does not have. SPVE is only
+ *                    written with a vector, a channel always with a
+ *                    priority; reads are the channel's.
+ *   dispatch         0x40 + 0x10 * n in the sender's per-CPU block,
+ *                    written with 1 << n: 4-7 are CTPR (a priority is
+ *                    0-15), WHOAMI and IACK (read-only) and EOI (written
+ *                    with 0).
+ */
+static int openpic_alias_ivpr(OpenPICState *opp, hwaddr addr)
+{
+    int n;
+
+    if (!opp->ipi_alias || addr < 0x10E0 || (addr & 0xF)) {
+        return -1;
+    }
+    n = (addr - 0x10A0) >> 4;
+    return n < opp->nb_ipi ? n : -1;
+}
+
+static int openpic_alias_ipidr(OpenPICState *opp, hwaddr addr, uint32_t val)
+{
+    int n;
+
+    if (!opp->ipi_alias || addr < 0x80) {
+        return -1;
+    }
+    n = (addr - 0x40) >> 4;
+    if (n >= opp->nb_ipi || (n < 8 && val != 1U << n)) {
+        return -1;
+    }
+    return n;
+}
+
+static void openpic_ipi_dispatch(OpenPICState *opp, int ch, uint32_t val)
+{
+    /* we use IDE as mask which CPUs to deliver the IPI to still. */
+    opp->src[opp->irq_ipi0 + ch].destmask |= val;
+    openpic_set_irq(opp, opp->irq_ipi0 + ch, 1);
+    openpic_set_irq(opp, opp->irq_ipi0 + ch, 0);
+}
+
 static void openpic_reset(DeviceState *d);
 
 /*
@@ -398,6 +449,7 @@ static void openpic_set_irq(void *opaque, int n_IRQ, int level)
     src = &opp->src[n_IRQ];
     DPRINTF("openpic: set irq %d = %d ivpr=0x%08x",
             n_IRQ, level, src->ivpr);
+    src->line = !!level;
     if (src->level) {
         /* level-sensitive irq */
         src->pending = level;
@@ -487,6 +539,31 @@ static inline void write_IRQreg_idr(OpenPICState *opp, int n_IRQ, uint32_t val)
     }
 }
 
+/* Guest IDR write: an active INT source moves to its new destinations */
+static void openpic_write_idr(OpenPICState *opp, int n_IRQ, uint32_t val)
+{
+    IRQSource *src = &opp->src[n_IRQ];
+    uint32_t old_destmask = src->destmask;
+    int old_output = src->output;
+    int i;
+
+    write_IRQreg_idr(opp, n_IRQ, val);
+
+    if (!(src->ivpr & IVPR_ACTIVITY_MASK) ||
+        old_output != OPENPIC_OUTPUT_INT || src->output != OPENPIC_OUTPUT_INT ||
+        src->destmask == old_destmask) {
+        return;
+    }
+
+    for (i = 0; i < opp->nb_cpus; i++) {
+        if (old_destmask & (1 << i)) {
+            IRQ_local_pipe(opp, i, n_IRQ, false, true);
+        }
+    }
+    src->ivpr &= ~IVPR_ACTIVITY_MASK;
+    openpic_update_irq(opp, n_IRQ);
+}
+
 static inline void write_IRQreg_ilr(OpenPICState *opp, int n_IRQ, uint32_t val)
 {
     if (opp->flags & OPENPIC_FLAG_ILR) {
@@ -503,6 +580,7 @@ static inline void write_IRQreg_ilr(OpenPICState *opp, int n_IRQ, uint32_t val)
 static inline void write_IRQreg_ivpr(OpenPICState *opp, int n_IRQ, uint32_t val)
 {
     uint32_t mask;
+    bool was_level;
 
     /*
      * NOTE when implementing newer FSL MPIC models: starting with v4.0,
@@ -522,7 +600,26 @@ static inline void write_IRQreg_ivpr(OpenPICState *opp, int n_IRQ, uint32_t val)
      */
     switch (opp->src[n_IRQ].type) {
     case IRQ_TYPE_NORMAL:
+        was_level = opp->src[n_IRQ].level;
         opp->src[n_IRQ].level = !!(opp->src[n_IRQ].ivpr & IVPR_SENSE_MASK);
+        /*
+         * A change of sense re-samples the source. Level-sensitive:
+         * pending mirrors the input line; the line's state was tracked
+         * all along, including while the source was edge-triggered or
+         * masked. Edge-triggered: nothing has been latched yet.
+         *
+         * Without this, an edge latched while the source was masked
+         * (or before a reset that kept the pending flag) survived a
+         * switch to level-sensitive with the line low, and no line
+         * transition would ever clear it: an interrupt storm on the
+         * vector, IACK returning it after every EOI. Seen on mac99
+         * with the KeyLargo I2C source (0x1a) after a warm restart
+         * from Mac OS X 10.4 into its install DVD.
+         */
+        if (opp->src[n_IRQ].level != was_level) {
+            opp->src[n_IRQ].pending = opp->src[n_IRQ].level ?
+                                      opp->src[n_IRQ].line : 0;
+        }
         break;
 
     case IRQ_TYPE_FSLINT:
@@ -564,7 +661,7 @@ static void openpic_gbl_write(void *opaque, hwaddr addr, uint64_t val,
 {
     OpenPICState *opp = opaque;
     IRQDest *dst;
-    int idx;
+    int idx, n_IPI;
 
     DPRINTF("%s: addr %#" HWADDR_PRIx " <= %08" PRIx64,
             __func__, addr, val);
@@ -613,6 +710,11 @@ static void openpic_gbl_write(void *opaque, hwaddr addr, uint64_t val,
         write_IRQreg_ivpr(opp, opp->irq_ipi0 + idx, val);
         break;
     case 0x10E0: /* SPVE */
+        n_IPI = openpic_alias_ivpr(opp, addr);
+        if (n_IPI >= 0 && (val & ~opp->vector_mask)) {
+            write_IRQreg_ivpr(opp, opp->irq_ipi0 + n_IPI, val);
+            break;
+        }
         opp->spve = val & opp->vector_mask;
         break;
     default:
@@ -624,6 +726,7 @@ static uint64_t openpic_gbl_read(void *opaque, hwaddr addr, unsigned len)
 {
     OpenPICState *opp = opaque;
     uint32_t retval;
+    int n_IPI;
 
     DPRINTF("%s: addr %#" HWADDR_PRIx, __func__, addr);
     retval = 0xFFFFFFFF;
@@ -667,7 +770,9 @@ static uint64_t openpic_gbl_read(void *opaque, hwaddr addr, unsigned len)
         }
         break;
     case 0x10E0: /* SPVE */
-        retval = opp->spve;
+        n_IPI = openpic_alias_ivpr(opp, addr);
+        retval = n_IPI >= 0 ? read_IRQreg_ivpr(opp, opp->irq_ipi0 + n_IPI)
+                            : opp->spve;
         break;
     default:
         break;
@@ -704,6 +809,12 @@ static void qemu_timer_cb(void *opaque)
 static void openpic_tmr_set_tmr(OpenPICTimer *tmr, uint32_t val, bool enabled)
 {
     uint64_t ns = ticks_to_ns(val & ~TCCR_TOG);
+
+    /* Only the Freescale models create the timers; the others map the regs */
+    if (!tmr->qemu_timer) {
+        tmr->qemu_timer_active = false;
+        return;
+    }
     /*
      * A count of zero causes a timer to be set to expire immediately.  This
      * effectively stops the simulation since the timer is constantly expiring
@@ -746,7 +857,7 @@ static void openpic_tmr_write(void *opaque, hwaddr addr, uint64_t val,
                               unsigned len)
 {
     OpenPICState *opp = opaque;
-    int idx;
+    int idx, n_IPI;
 
     DPRINTF("%s: addr %#" HWADDR_PRIx " <= %08" PRIx64,
             __func__, (addr + 0x10f0), val);
@@ -754,6 +865,11 @@ static void openpic_tmr_write(void *opaque, hwaddr addr, uint64_t val,
         return;
     }
 
+    n_IPI = openpic_alias_ivpr(opp, addr + OPENPIC_TMR_REG_START);
+    if (n_IPI >= 0) {
+        write_IRQreg_ivpr(opp, opp->irq_ipi0 + n_IPI, val);
+        return;
+    }
     if (addr == 0) {
         /* TFRR */
         opp->tfrr = val;
@@ -782,7 +898,7 @@ static void openpic_tmr_write(void *opaque, hwaddr addr, uint64_t val,
         write_IRQreg_ivpr(opp, opp->irq_tim0 + idx, val);
         break;
     case 0x30: /* TDR */
-        write_IRQreg_idr(opp, opp->irq_tim0 + idx, val);
+        openpic_write_idr(opp, opp->irq_tim0 + idx, val);
         break;
     }
 }
@@ -791,10 +907,15 @@ static uint64_t openpic_tmr_read(void *opaque, hwaddr addr, unsigned len)
 {
     OpenPICState *opp = opaque;
     uint32_t retval = -1;
-    int idx;
+    int idx, n_IPI;
 
     DPRINTF("%s: addr %#" HWADDR_PRIx, __func__, addr + 0x10f0);
     if (addr & 0xF) {
+        goto out;
+    }
+    n_IPI = openpic_alias_ivpr(opp, addr + OPENPIC_TMR_REG_START);
+    if (n_IPI >= 0) {
+        retval = read_IRQreg_ivpr(opp, opp->irq_ipi0 + n_IPI);
         goto out;
     }
     if (addr == 0) {
@@ -825,6 +946,17 @@ out:
     return retval;
 }
 
+/*
+ * The KeyLargo source window holds the 64 external sources only. The IPIs
+ * and timers that follow them in src[] have their own registers; guests
+ * that disable every "source" up to their IPI vector (NetBSD) must not
+ * reach them through here.
+ */
+static bool openpic_src_exists(OpenPICState *opp, int idx)
+{
+    return opp->model != OPENPIC_MODEL_KEYLARGO || idx < opp->irq_ipi0;
+}
+
 static void openpic_src_write(void *opaque, hwaddr addr, uint64_t val,
                               unsigned len)
 {
@@ -836,13 +968,16 @@ static void openpic_src_write(void *opaque, hwaddr addr, uint64_t val,
 
     addr = addr & 0xffff;
     idx = addr >> 5;
+    if (!openpic_src_exists(opp, idx)) {
+        return;
+    }
 
     switch (addr & 0x1f) {
     case 0x00:
         write_IRQreg_ivpr(opp, idx, val);
         break;
     case 0x10:
-        write_IRQreg_idr(opp, idx, val);
+        openpic_write_idr(opp, idx, val);
         break;
     case 0x18:
         write_IRQreg_ilr(opp, idx, val);
@@ -861,6 +996,9 @@ static uint64_t openpic_src_read(void *opaque, uint64_t addr, unsigned len)
 
     addr = addr & 0xffff;
     idx = addr >> 5;
+    if (!openpic_src_exists(opp, idx)) {
+        return 0;
+    }
 
     switch (addr & 0x1f) {
     case 0x00:
@@ -982,16 +1120,17 @@ static void openpic_cpu_write_internal(void *opaque, hwaddr addr,
     }
     dst = &opp->dst[idx];
     addr &= 0xFF0;
+    n_IRQ = openpic_alias_ipidr(opp, addr, val);
+    if (n_IRQ >= 0) {
+        openpic_ipi_dispatch(opp, n_IRQ, val);
+        return;
+    }
     switch (addr) {
     case 0x40: /* IPIDR */
     case 0x50:
     case 0x60:
     case 0x70:
-        idx = (addr - 0x40) >> 4;
-        /* we use IDE as mask which CPUs to deliver the IPI to still. */
-        opp->src[opp->irq_ipi0 + idx].destmask |= val;
-        openpic_set_irq(opp, opp->irq_ipi0 + idx, 1);
-        openpic_set_irq(opp, opp->irq_ipi0 + idx, 0);
+        openpic_ipi_dispatch(opp, (addr - 0x40) >> 4, val);
         break;
     case 0x80: /* CTPR */
         dst->ctpr = val & 0x0000000F;
@@ -1092,7 +1231,7 @@ static uint32_t openpic_iack(OpenPICState *opp, IRQDest *dst, int cpu)
     }
 
     /* Timers and IPIs support multicast. */
-    if (((irq >= opp->irq_ipi0) && (irq < (opp->irq_ipi0 + OPENPIC_MAX_IPI))) ||
+    if (((irq >= opp->irq_ipi0) && (irq < (opp->irq_ipi0 + opp->nb_ipi))) ||
         ((irq >= opp->irq_tim0) && (irq < (opp->irq_tim0 + OPENPIC_MAX_TMR)))) {
         DPRINTF("irq is IPI or TMR");
         src->destmask &= ~(1 << cpu);
@@ -1273,6 +1412,12 @@ static void openpic_reset(DeviceState *d)
         switch (opp->src[i].type) {
         case IRQ_TYPE_NORMAL:
             opp->src[i].level = !!(opp->ivpr_reset & IVPR_SENSE_MASK);
+            /*
+             * Reset drops any latched edge; a level-sensitive source
+             * comes up reflecting its input line, which a device that
+             * is not itself reset may well still be driving.
+             */
+            opp->src[i].pending = opp->src[i].level ? opp->src[i].line : 0;
             break;
 
         case IRQ_TYPE_FSLINT:
@@ -1337,6 +1482,7 @@ static void fsl_common_init(OpenPICState *opp)
     opp->idr_reset = 1 << 0;
     opp->max_irq = OPENPIC_MAX_IRQ;
 
+    opp->nb_ipi = OPENPIC_MAX_IPI;
     opp->irq_ipi0 = virq;
     virq += OPENPIC_MAX_IPI;
     opp->irq_tim0 = virq;
@@ -1540,6 +1686,10 @@ static void openpic_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "property 'nb_cpus' can be at most %d", MAX_CPU);
         return;
     }
+    if (opp->ipi_alias && opp->model != OPENPIC_MODEL_KEYLARGO) {
+        error_setg(errp, "property 'ipi-alias' needs the KeyLargo model");
+        return;
+    }
 
     switch (opp->model) {
     case OPENPIC_MODEL_FSL_MPIC_20:
@@ -1577,18 +1727,22 @@ static void openpic_realize(DeviceState *dev, Error **errp)
         opp->tfrr_reset = 4160000;
         opp->ivpr_reset = IVPR_MASK_MASK | IVPR_MODE_MASK;
         opp->idr_reset = 0;
-        opp->max_irq = KEYLARGO_MAX_IRQ;
+        opp->nb_ipi = opp->ipi_alias ? MAX(opp->nb_cpus, KEYLARGO_MAX_IPI)
+                                     : KEYLARGO_MAX_IPI;
+        opp->max_irq = KEYLARGO_MAX_EXT + opp->nb_ipi;
         opp->irq_ipi0 = KEYLARGO_IPI_IRQ;
-        opp->irq_tim0 = KEYLARGO_TMR_IRQ;
+        /* Timers don't exist but this makes the code happy... */
+        opp->irq_tim0 = opp->irq_ipi0 + opp->nb_ipi;
         opp->brr1 = -1;
         opp->mpic_mode_mask = GCR_MODE_MIXED;
 
-        if (opp->nb_cpus != 1) {
-            error_setg(errp, "Only UP supported today");
+        if (!opp->ipi_alias && opp->nb_cpus > KEYLARGO_MAX_CPU) {
+            error_setg(errp, "KeyLargo OpenPIC supports at most %d CPUs "
+                       "without ipi-alias", KEYLARGO_MAX_CPU);
             return;
         }
 
-        map_list(opp, list_le, &list_count);
+        map_list(opp, opp->big_endian ? list_be : list_le, &list_count);
         break;
     }
 
@@ -1611,6 +1765,8 @@ static void openpic_realize(DeviceState *dev, Error **errp)
 static const Property openpic_properties[] = {
     DEFINE_PROP_UINT32("model", OpenPICState, model, OPENPIC_MODEL_FSL_MPIC_20),
     DEFINE_PROP_UINT32("nb_cpus", OpenPICState, nb_cpus, 1),
+    DEFINE_PROP_BOOL("big-endian", OpenPICState, big_endian, false),
+    DEFINE_PROP_BOOL("ipi-alias", OpenPICState, ipi_alias, false),
 };
 
 static void openpic_class_init(ObjectClass *oc, const void *data)

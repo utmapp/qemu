@@ -33,6 +33,9 @@
 #include "migration/vmstate.h"
 #include "hw/char/escc.h"
 #include "hw/misc/macio/macio.h"
+#include "hw/misc/macio/tas3004.h"
+#include "hw/misc/macio/cs8420.h"
+#include "hw/i2c/i2c.h"
 #include "hw/intc/heathrow_pic.h"
 #include "trace.h"
 
@@ -101,13 +104,17 @@ static bool macio_common_realize(PCIDevice *d, Error **errp)
     sbd = SYS_BUS_DEVICE(&s->dbdma);
     memory_region_add_subregion(&s->bar, 0x08000,
                                 sysbus_mmio_get_region(sbd, 0));
+    DBDMA_set_address_space(&s->dbdma, pci_device_iommu_address_space(d));
 
-    if (!qdev_realize(DEVICE(&s->screamer), BUS(&s->macio_bus), errp)) {
-        return false;
+    /* The K2 has an I2S cell in place of the Screamer */
+    if (OBJECT(&s->screamer)->parent) {
+        if (!qdev_realize(DEVICE(&s->screamer), BUS(&s->macio_bus), errp)) {
+            return false;
+        }
+        sbd = SYS_BUS_DEVICE(&s->screamer);
+        memory_region_add_subregion(&s->bar, 0x14000,
+                                    sysbus_mmio_get_region(sbd, 0));
     }
-    sbd = SYS_BUS_DEVICE(&s->screamer);
-    memory_region_add_subregion(&s->bar, 0x14000,
-                                sysbus_mmio_get_region(sbd, 0));
 
     qdev_prop_set_uint32(DEVICE(&s->escc), "disabled", 0);
     qdev_prop_set_uint32(DEVICE(&s->escc), "frequency", ESCC_CLOCK);
@@ -280,8 +287,17 @@ static void macio_newworld_realize(PCIDevice *d, Error **errp)
     SysBusDevice *sbd;
     MemoryRegion *timer_memory = NULL;
 
+    if (ns->k2) {
+        object_unparent(OBJECT(&s->screamer));
+    }
+
     if (!macio_common_realize(d, errp)) {
         return;
+    }
+
+    if (ns->k2) {
+        pci_config_set_device_id(d->config, PCI_DEVICE_ID_APPLE_K2_MACIO);
+        pci_config_set_revision(d->config, 0x60);
     }
 
     /* OpenPIC */
@@ -292,22 +308,51 @@ static void macio_newworld_realize(PCIDevice *d, Error **errp)
                                 sysbus_mmio_get_region(sbd, 0));
 
     sbd = SYS_BUS_DEVICE(&s->escc);
-    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(pic_dev, NEWWORLD_ESCCB_IRQ));
-    sysbus_connect_irq(sbd, 1, qdev_get_gpio_in(pic_dev, NEWWORLD_ESCCA_IRQ));
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(pic_dev,
+                       ns->k2 ? K2_ESCCB_IRQ : NEWWORLD_ESCCB_IRQ));
+    sysbus_connect_irq(sbd, 1, qdev_get_gpio_in(pic_dev,
+                       ns->k2 ? K2_ESCCA_IRQ : NEWWORLD_ESCCA_IRQ));
 
-    /* IDE buses */
-    if (!macio_realize_ide(s, &ns->ide[0],
-                           qdev_get_gpio_in(pic_dev, NEWWORLD_IDE0_IRQ),
-                           qdev_get_gpio_in(pic_dev, NEWWORLD_IDE0_DMA_IRQ),
-                           0x16, errp)) {
-        return;
+    /* K2 I2C with the TAS3004 and CS8420, FCRs and the I2S-a cell */
+    if (ns->k2) {
+        if (!audio_be_check(&ns->sound.audio_be, errp)) {
+            return;
+        }
+        keywest_i2c_init(&ns->i2c, DEVICE(d), "k2-i2c", 0x1000);
+        ns->i2c.irq = qdev_get_gpio_in(pic_dev, K2_I2C_IRQ);
+        memory_region_add_subregion(&s->bar, 0x18000, &ns->i2c.mem);
+
+        k2_sound_init(&ns->sound, DEVICE(d), &s->bar);
+        ns->sound.codec = i2c_slave_create_simple(ns->i2c.bus, TYPE_TAS3004,
+                                                  TAS3004_I2C_ADDR);
+        i2c_slave_create_simple(ns->i2c.bus, TYPE_CS8420, CS8420_I2C_ADDR);
+        k2_sound_register_dma(&ns->sound, &s->dbdma,
+                              qdev_get_gpio_in(pic_dev, K2_I2S_TX_DMA_IRQ),
+                              qdev_get_gpio_in(pic_dev, K2_I2S_RX_DMA_IRQ));
     }
 
-    if (!macio_realize_ide(s, &ns->ide[1],
-                           qdev_get_gpio_in(pic_dev, NEWWORLD_IDE1_IRQ),
-                           qdev_get_gpio_in(pic_dev, NEWWORLD_IDE1_DMA_IRQ),
-                           0x1a, errp)) {
-        return;
+    /* IDE buses; the K2's ATA is a separate PCI function */
+    if (ns->k2) {
+        memory_region_del_subregion(&s->bar, &ns->ide[0].mem);
+        memory_region_del_subregion(&s->bar, &ns->ide[1].mem);
+        object_unparent(OBJECT(&ns->ide[0]));
+        object_unparent(OBJECT(&ns->ide[1]));
+    } else {
+        if (!macio_realize_ide(s, &ns->ide[0],
+                               qdev_get_gpio_in(pic_dev, NEWWORLD_IDE0_IRQ),
+                               qdev_get_gpio_in(pic_dev,
+                                                NEWWORLD_IDE0_DMA_IRQ),
+                               0x16, errp)) {
+            return;
+        }
+
+        if (!macio_realize_ide(s, &ns->ide[1],
+                               qdev_get_gpio_in(pic_dev, NEWWORLD_IDE1_IRQ),
+                               qdev_get_gpio_in(pic_dev,
+                                                NEWWORLD_IDE1_DMA_IRQ),
+                               0x1a, errp)) {
+            return;
+        }
     }
 
     /* Timer */
@@ -356,6 +401,10 @@ static void macio_newworld_realize(PCIDevice *d, Error **errp)
         sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(pic_dev, NEWWORLD_CUDA_IRQ));
         memory_region_add_subregion(&s->bar, 0x16000,
                                     sysbus_mmio_get_region(sbd, 0));
+    }
+
+    if (ns->k2) {
+        return;
     }
 
     /* Screamer */
@@ -427,9 +476,21 @@ static const VMStateDescription vmstate_macio_newworld = {
     }
 };
 
+static void macio_newworld_reset(DeviceState *dev)
+{
+    NewWorldMacIOState *ns = NEWWORLD_MACIO(dev);
+
+    if (ns->k2) {
+        keywest_i2c_reset(&ns->i2c);
+        k2_sound_reset(&ns->sound);
+    }
+}
+
 static const Property macio_newworld_properties[] = {
     DEFINE_PROP_BOOL("has-pmu", NewWorldMacIOState, has_pmu, false),
     DEFINE_PROP_BOOL("has-adb", NewWorldMacIOState, has_adb, false),
+    DEFINE_PROP_BOOL("k2", NewWorldMacIOState, k2, false),
+    DEFINE_AUDIO_PROPERTIES(NewWorldMacIOState, sound.audio_be),
 };
 
 static void macio_newworld_class_init(ObjectClass *oc, const void *data)
@@ -440,6 +501,7 @@ static void macio_newworld_class_init(ObjectClass *oc, const void *data)
     pdc->realize = macio_newworld_realize;
     pdc->device_id = PCI_DEVICE_ID_APPLE_UNI_N_KEYL;
     dc->vmsd = &vmstate_macio_newworld;
+    device_class_set_legacy_reset(dc, macio_newworld_reset);
     device_class_set_props(dc, macio_newworld_properties);
 }
 

@@ -30,6 +30,8 @@
 #include "hw/core/sysbus.h"
 
 #define MACIO_NVRAM_SIZE 0x2000
+/* Two 8 KB flash banks, byte-addressed, as on a G5 */
+#define MACIO_NVRAM_FLASH_SIZE 0x4000
 
 #define TYPE_MACIO_NVRAM "macio-nvram"
 OBJECT_DECLARE_SIMPLE_TYPE(MacIONVRAMState, MACIO_NVRAM)
@@ -41,6 +43,9 @@ struct MacIONVRAMState {
 
     uint32_t size;
     uint32_t it_shift;
+    bool flash;                 /* Intel-style flash command interface */
+    uint8_t flash_cmd;
+    uint8_t flash_status;
 
     MemoryRegion mem;
     uint8_t *data;
@@ -48,5 +53,17 @@ struct MacIONVRAMState {
 };
 
 void pmac_format_nvram_partition(MacIONVRAMState *nvr, int len);
+void pmac_format_nvram_core99(MacIONVRAMState *nvr);
+bool pmac_nvram_core99_valid(MacIONVRAMState *nvr);
+void pmac_nvram_core99_set_prom_env(MacIONVRAMState *nvr);
+BlockBackend *macio_nvram_default_blk(const char *filename, uint32_t size,
+                                      uint8_t fill);
+
+/*
+ * A NewWorld Mac's NVRAM: two banks of `bank` bytes, byte-addressed, the
+ * first for Open Firmware and the second for Mac OS X.  The device is
+ * twice `bank` bytes long.  See the comment on the definition.
+ */
+void pmac_format_nvram_banks(MacIONVRAMState *nvr, int bank);
 
 #endif /* MAC_NVRAM_H */

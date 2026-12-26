@@ -81,6 +81,8 @@ static TCGv cpu_reserve_val2;
 static TCGv cpu_fpscr;
 static TCGv_i32 cpu_access_type;
 
+static void native_vmx_init(void);
+
 void ppc_translate_init(void)
 {
     int i;
@@ -163,11 +165,23 @@ void ppc_translate_init(void)
     cpu_access_type = tcg_global_mem_new_i32(tcg_env,
                                              offsetof(CPUPPCState, access_type),
                                              "access_type");
+
+    native_vmx_init();
 }
 
 /* internal defines */
+/* A deferred slow path of an inline FP op (fp-impl.c.inc) */
+typedef struct NativeFPSlow {
+    TCGLabel *slow;
+    target_ulong next;      /* address of the following instruction */
+    int op, frt, x, y, z;
+} NativeFPSlow;
+
 struct DisasContext {
     DisasContextBase base;
+    bool fp_fast;           /* HFLAGS_FP_FAST */
+    int n_nfp;
+    NativeFPSlow nfp[64];
     target_ulong cia;  /* current instruction address */
     uint32_t opcode;
     /* Routine used to access memory */
@@ -2482,8 +2496,28 @@ static inline void gen_check_tlb_flush(DisasContext *ctx, bool global)
         ctx->base.is_jmp = DISAS_EXIT_UPDATE;
     }
 }
+
+/* Complete a pending TLB flush, leaving the TB only when one was pending */
+static inline void gen_check_pending_tlb_flush(DisasContext *ctx)
+{
+    TCGv_i32 t;
+    TCGLabel *l;
+
+    if (!ctx->lazy_tlb_flush) {
+        return;
+    }
+    l = gen_new_label();
+    t = tcg_temp_new_i32();
+    tcg_gen_ld_i32(t, tcg_env, offsetof(CPUPPCState, tlb_need_flush));
+    tcg_gen_brcondi_i32(TCG_COND_EQ, t, 0, l);
+    gen_helper_check_tlb_flush_global(tcg_env);
+    gen_update_nip(ctx, ctx->base.pc_next);
+    tcg_gen_exit_tb(NULL, 0);
+    gen_set_label(l);
+}
 #else
 static inline void gen_check_tlb_flush(DisasContext *ctx, bool global) { }
+static inline void gen_check_pending_tlb_flush(DisasContext *ctx) { }
 #endif
 
 #if defined(TARGET_PPC64)
@@ -2653,6 +2687,23 @@ static void gen_lookup_and_goto_ptr(DisasContext *ctx)
     }
 }
 
+/*
+ * A branch to cpu_nip that changes nothing else: the next TB has this
+ * TB's hflags and cs_base, so the jump cache can be probed inline.
+ */
+static void gen_branch_lookup_and_goto_ptr(DisasContext *ctx)
+{
+    if (unlikely(ctx->singlestep_flags) ||
+        (tb_cflags(ctx->base.tb) & CF_NO_GOTO_PTR)) {
+        gen_lookup_and_goto_ptr(ctx);
+    } else {
+        TCGv_i64 pc = tcg_temp_new_i64();
+
+        tcg_gen_extu_tl_i64(pc, cpu_nip);
+        translator_lookup_and_goto_ptr(&ctx->base, pc);
+    }
+}
+
 /***                                Branch                                 ***/
 static void gen_goto_tb(DisasContext *ctx, unsigned tb_slot_idx,
                         target_ulong dest)
@@ -2667,7 +2718,7 @@ static void gen_goto_tb(DisasContext *ctx, unsigned tb_slot_idx,
         tcg_gen_exit_tb(ctx->base.tb, tb_slot_idx);
     } else {
         tcg_gen_movi_tl(cpu_nip, dest & ~3);
-        gen_lookup_and_goto_ptr(ctx);
+        gen_branch_lookup_and_goto_ptr(ctx);
     }
 }
 
@@ -4999,8 +5050,14 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     uint32_t hflags = ctx->base.tb->flags;
 
     ctx->spr_cb = env->spr_cb;
+    ctx->fp_fast = (hflags >> HFLAGS_FP_FAST) & 1;
+    ctx->n_nfp = 0;
     ctx->pr = (hflags >> HFLAGS_PR) & 1;
     ctx->mem_idx = (hflags >> HFLAGS_DMMU_IDX) & 7;
+    if (!(ctx->mem_idx & 2)) {
+        /* As ppc_env_mmu_index(): cs_base is the TLB slot. */
+        ctx->mem_idx |= ctx->base.tb->cs_base << 2;
+    }
     ctx->dr = (hflags >> HFLAGS_DR) & 1;
     ctx->hv = (hflags >> HFLAGS_HV) & 1;
     ctx->insns_flags = env->insns_flags;
@@ -5076,6 +5133,13 @@ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     insn = translator_ldl_end(env, dcbase, pc, mo_endian);
     ctx->base.pc_next = pc += 4;
 
+#if !defined(CONFIG_USER_ONLY)
+    if (insn == 0x00005041 && cpu->host_video) {
+        /* host-video.c: the guest's QuickTime component's call */
+        gen_helper_host_video(tcg_env);
+        ok = true;
+    } else
+#endif
     if (!is_prefix_insn(ctx, insn)) {
         ctx->opcode = insn;
         ok = (decode_insn32(ctx, insn) ||
@@ -5103,7 +5167,7 @@ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     }
 }
 
-static void ppc_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)
+static void ppc_tr_tb_exit(DisasContextBase *dcbase, CPUState *cs)
 {
     DisasContext *ctx = container_of(dcbase, DisasContext, base);
     DisasJumpType is_jmp = ctx->base.is_jmp;
@@ -5178,6 +5242,15 @@ static void ppc_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)
     default:
         g_assert_not_reached();
     }
+}
+
+static void ppc_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)
+{
+    DisasContext *ctx = container_of(dcbase, DisasContext, base);
+
+    ppc_tr_tb_exit(dcbase, cs);
+    /* out of line, after the TB's exit, so the fast paths never branch */
+    native_fp_emit_slow_paths(ctx);
 }
 
 static const TranslatorOps ppc_tr_ops = {

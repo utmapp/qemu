@@ -390,6 +390,8 @@ static int cpu_post_load(void *opaque, int version_id)
     }
     if (tcg_enabled()) {
         target_ulong dr7;
+        cpu_sync_bndcs_hflags(env);
+        cpu_sync_avx_hflag(env);
         update_fp_status(env);
         update_mxcsr_status(env);
 

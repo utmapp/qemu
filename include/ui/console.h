@@ -308,6 +308,13 @@ int qemu_console_set_ui_info(QemuConsole *con, QemuUIInfo *info, bool delay);
 
 void qemu_console_update(QemuConsole *con, int x, int y, int w, int h);
 void qemu_console_update_full(QemuConsole *con);
+/*
+ * Ask the UI to run its device refresh on the next main-loop iteration
+ * instead of waiting for the polling interval: for a device that knows a
+ * frame is ready now (a page flip, a render-queue completion).  Repeated
+ * calls coalesce into one refresh; safe to call from a worker thread.
+ */
+void qemu_console_refresh_soon(QemuConsole *con);
 void qemu_console_set_surface(QemuConsole *con,
                               DisplaySurface *surface);
 void qemu_console_text_set_cursor(QemuConsole *con, int x, int y);

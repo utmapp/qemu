@@ -43,8 +43,22 @@ static bool map_format(pixman_format_code_t format,
         return true;
     case PIXMAN_BE_x8r8g8b8:
     case PIXMAN_BE_a8r8g8b8:
-        *glformat = GL_RGBA;
-        *gltype = GL_UNSIGNED_BYTE;
+        /*
+         * Bytes A/X, R, G, B (big-endian guests' framebuffers).  Desktop GL
+         * reads them as a packed BGRA word; GLES uploads them as RGBA bytes
+         * and a swizzle puts R, G, B back in place.
+         */
+        if (epoxy_is_desktop_gl()) {
+            *glformat = GL_BGRA_EXT;
+#if HOST_BIG_ENDIAN
+            *gltype = GL_UNSIGNED_INT_8_8_8_8_REV;
+#else
+            *gltype = GL_UNSIGNED_INT_8_8_8_8;
+#endif
+        } else {
+            *glformat = GL_RGBA;
+            *gltype = GL_UNSIGNED_BYTE;
+        }
         return true;
     case PIXMAN_r5g6b5:
         *glformat = GL_RGB;
@@ -92,6 +106,12 @@ void surface_gl_create_texture(QemuGLShader *gls,
                      surface_width(surface), surface_height(surface), 0,
                      glformat, gltype, surface_data(surface));
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
+        if (surface_format(surface) == PIXMAN_BE_x8r8g8b8 ||
+            surface_format(surface) == PIXMAN_BE_a8r8g8b8) {
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_GREEN);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_BLUE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_ALPHA);
+        }
     }
 
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);

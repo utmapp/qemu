@@ -34,6 +34,8 @@
 #include "mmu-book3s-v3.h"
 #include "mmu-books.h"
 #include "helper_regs.h"
+#include "system/tcg.h"
+#include "exec/cputlb.h"
 
 #ifdef CONFIG_TCG
 #include "exec/helper-proto.h"
@@ -83,6 +85,155 @@ static ppc_slb_t *slb_lookup(PowerPCCPU *cpu, target_ulong eaddr)
     return NULL;
 }
 
+/*
+ * What an SLB change leaves pending until the next context-synchronizing
+ * event: on a 970, a switch to the QEMU TLB of the new SLB contents (see
+ * ppc_hash64_slb_sync); on other MMUs, @flush.
+ */
+static uint32_t slb_change_flush(CPUPPCState *env, uint32_t flush)
+{
+    return env->mmu_model == POWERPC_MMU_64B && tcg_enabled() ?
+           TLB_NEED_SLB_SWITCH : flush;
+}
+
+#ifdef CONFIG_TCG
+static bool slb_set_has(CPUPPCState *env, int set, uint64_t esid,
+                        uint64_t vsid)
+{
+    for (int i = 0; i < env->slb_set[set].n; i++) {
+        if (env->slb_set[set].e[i].esid == esid &&
+            env->slb_set[set].e[i].vsid == vsid) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * A 970's TLB is tagged with the virtual address, so changing the SLB only
+ * costs it the few ERAT entries, and Mac OS X rewrites the SLB on every
+ * switch between the kernel's and a task's address space and whenever the
+ * kernel moves its window into a task.  QEMU's TLB is indexed by effective
+ * address, and flushing all of it each time made the guest walk its page
+ * table millions of times a second.  So the TLB of each recently used SLB
+ * content is retained, and is used again when the SLB has exactly that
+ * content; the slot an entry sits in doesn't matter.  Every other TLB
+ * invalidation still drops the retained ones (see tlb_context_switch).
+ *
+ * The active TLB only holds translations made through the entries of the
+ * active set.  Called at the context-synchronizing event after the SLB
+ * changed.
+ */
+void ppc_hash64_slb_sync(PowerPCCPU *cpu)
+{
+    CPUPPCState *env = &cpu->env;
+    int active = env->slb_set_active;
+    int target = -1, victim = -1, n = 0, common = 0;
+    int valid[PPC_SLB_SET_ENTRIES];
+
+    assert(cpu->hash64_opts->slb_size <= PPC_SLB_SET_ENTRIES);
+    for (int i = 0; i < cpu->hash64_opts->slb_size; i++) {
+        if (env->slb[i].esid & SLB_ESID_V) {
+            valid[n++] = i;
+        }
+    }
+
+    for (int set = 0; set < PPC_SLB_SETS; set++) {
+        int found = 0;
+
+        if (env->slb_set[set].key && env->slb_set[set].n <= n &&
+            (set == active || env->slb_set[set].n == n)) {
+            for (int i = 0; i < n; i++) {
+                ppc_slb_t *slb = &env->slb[valid[i]];
+
+                found += slb_set_has(env, set, slb->esid, slb->vsid);
+            }
+            if (found == n && env->slb_set[set].n == n) {
+                target = set;
+                if (set == active) {
+                    break;
+                }
+            }
+            if (set == active) {
+                common = found;
+            }
+        }
+        if (set != active &&
+            (victim < 0 ||
+             env->slb_set[set].used < env->slb_set[victim].used)) {
+            victim = set;
+        }
+    }
+
+    if (target < 0) {
+        /*
+         * Entries were only added to the active set: its translations are
+         * all still right.  Otherwise start an empty TLB.
+         */
+        if (env->slb_set[active].key && common == env->slb_set[active].n) {
+            target = active;
+        } else {
+            target = victim;
+            env->slb_set[target].key = ++env->slb_set_clock;
+        }
+        env->slb_set[target].n = n;
+        for (int i = 0; i < n; i++) {
+            env->slb_set[target].e[i].esid = env->slb[valid[i]].esid;
+            env->slb_set[target].e[i].vsid = env->slb[valid[i]].vsid;
+        }
+    }
+    env->slb_set[target].used = ++env->slb_set_clock;
+    if (target != active) {
+        env->slb_set_active = target;
+        tlb_context_switch(CPU(cpu), env->slb_set[target].key, true);
+    }
+}
+
+/*
+ * For a machine with 970s, before its CPUs run.  A retained TLB is seldom
+ * flushed, and QEMU only grows a TLB when flushing it, so the ones used with
+ * translation on start at 1024 entries, the size of the 970's.  The jump
+ * cache is tagged with the retained TLB, so that a switch keeps it too.
+ */
+void ppc_hash64_slb_sets_init(void)
+{
+    tlb_floor_set(10, 0x3);
+    if (!tlb_context_jump_cache_enabled()) {
+        tlb_context_jump_cache_set(true);
+    }
+}
+
+/* This CPU's whole QEMU TLB was just flushed: start over with one set. */
+void ppc_hash64_slb_sets_flushed(PowerPCCPU *cpu)
+{
+    CPUPPCState *env = &cpu->env;
+
+    for (int set = 0; set < PPC_SLB_SETS; set++) {
+        env->slb_set[set].key = 0;
+        env->slb_set[set].used = 0;
+    }
+    env->slb_set[env->slb_set_active].key = ++env->slb_set_clock;
+    env->slb_set[env->slb_set_active].n = 0;
+    tlb_context_flushed(CPU(cpu), env->slb_set[env->slb_set_active].key);
+    ppc_hash64_slb_sync(cpu);
+}
+
+/*
+ * A translation is being made between an SLB change and the next context
+ * synchronization.  It goes to the old contents' TLB; if it comes from an
+ * entry those don't have, that TLB can't be used for them again.
+ */
+void ppc_hash64_slb_fill(PowerPCCPU *cpu, vaddr eaddr)
+{
+    CPUPPCState *env = &cpu->env;
+    ppc_slb_t *slb = slb_lookup(cpu, eaddr);
+
+    if (slb && !slb_set_has(env, env->slb_set_active, slb->esid, slb->vsid)) {
+        env->slb_set[env->slb_set_active].key = 0;
+    }
+}
+#endif /* CONFIG_TCG */
+
 void dump_slb(PowerPCCPU *cpu)
 {
     CPUPPCState *env = &cpu->env;
@@ -131,7 +282,7 @@ void HELPER(SLBIA)(CPUPPCState *env, uint32_t ih)
      * invalidated.
      */
 
-    env->tlb_need_flush |= TLB_NEED_LOCAL_FLUSH;
+    env->tlb_need_flush |= slb_change_flush(env, TLB_NEED_LOCAL_FLUSH);
 
     starting_entry = 1; /* default for IH=0,1,2,6 */
 
@@ -223,7 +374,8 @@ static void __helper_slbie(CPUPPCState *env, target_ulong addr,
          *      in QEMU, we just invalidate all TLBs
          */
         env->tlb_need_flush |=
-            (global == false ? TLB_NEED_LOCAL_FLUSH : TLB_NEED_GLOBAL_FLUSH);
+            (global == false ? slb_change_flush(env, TLB_NEED_LOCAL_FLUSH) :
+             TLB_NEED_GLOBAL_FLUSH);
     }
 }
 
@@ -279,6 +431,9 @@ int ppc_store_slb(PowerPCCPU *cpu, target_ulong slot,
         return -1;
     }
 
+    if (slb->esid != esid || slb->vsid != vsid) {
+        env->tlb_need_flush |= slb_change_flush(env, 0);
+    }
     slb->esid = esid;
     slb->vsid = vsid;
     slb->sps = sps;
@@ -342,8 +497,20 @@ static int ppc_find_slb_vsid(PowerPCCPU *cpu, target_ulong rb,
 void HELPER(SLBMTE)(CPUPPCState *env, target_ulong rb, target_ulong rs)
 {
     PowerPCCPU *cpu = env_archcpu(env);
+    target_ulong slot = rb & 0xfff;
+    target_ulong esid = rb & ~0xfffULL;
 
-    if (ppc_store_slb(cpu, rb & 0xfff, rb & ~0xfffULL, rs) < 0) {
+    /*
+     * Mac OS X, which runs on real 970s, leaves the faulting address's
+     * low bits in RB, so on the 970 decode only the ESID, the valid bit
+     * and the index bits of its 64-entry SLB.
+     */
+    if (env->mmu_model == POWERPC_MMU_64B) {
+        slot &= cpu->hash64_opts->slb_size - 1;
+        esid &= SLB_ESID_ESID | SLB_ESID_V;
+    }
+
+    if (ppc_store_slb(cpu, slot, esid, rs) < 0) {
         raise_exception_err_ra(env, POWERPC_EXCP_PROGRAM,
                                POWERPC_EXCP_INVAL, GETPC());
     }
@@ -1093,6 +1260,14 @@ bool ppc_hash64_xlate(PowerPCCPU *cpu, vaddr eaddr, MMUAccessType access_type,
             cs->exception_index = POWERPC_EXCP_DSEG;
             env->error_code = 0;
             env->spr[SPR_DAR] = eaddr;
+            /*
+             * Mac OS X reads DSISR on a 970 data segment interrupt and
+             * takes a stale "no PTE" bit to mean the segment is already
+             * mapped, so do not leave the previous fault's value there.
+             */
+            if (env->excp_model == POWERPC_EXCP_970) {
+                env->spr[SPR_DSISR] = 0;
+            }
             break;
         default:
             g_assert_not_reached();

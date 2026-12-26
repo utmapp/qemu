@@ -28,6 +28,7 @@
 #include "cpu-models.h"
 #include "spr_common.h"
 #include "internal.h"
+#include "mmu-hash64.h"
 
 /* Swap temporary saved registers with GPRs */
 void hreg_swap_gpr_tgpr(CPUPPCState *env)
@@ -182,6 +183,15 @@ static uint32_t hreg_compute_hflags_value(CPUPPCState *env)
     if (env->spr[SPR_LPCR] & LPCR_GTSE) {
         hflags |= 1 << HFLAGS_GTSE;
     }
+    /*
+     * The FPSCR state in which the A-form FP ops run inline on the host
+     * FPU (see native_fp_op() in translate/fp-impl.c.inc).  Only
+     * ppc_store_fpscr() changes these bits, and it recomputes hflags.
+     */
+    if (!(env->fpscr & (FP_VE | FP_OE | FP_UE | FP_ZE | FP_XE |
+                        FP_NI | FP_RN))) {
+        hflags |= 1 << HFLAGS_FP_FAST;
+    }
     if (env->spr[SPR_LPCR] & LPCR_HR) {
         hflags |= 1 << HFLAGS_HR;
     }
@@ -275,7 +285,11 @@ TCGTBCPUState ppc_get_tb_cpu_state(CPUState *cs)
     }
 #endif
 
-    return (TCGTBCPUState){ .pc = env->nip, .flags = hflags_current };
+    return (TCGTBCPUState){
+        .pc = env->nip,
+        .flags = hflags_current,
+        .cs_base = ppc_tb_cs_base(env),
+    };
 }
 #endif /* CONFIG_TCG */
 
@@ -381,15 +395,65 @@ void check_tlb_flush(CPUPPCState *env, bool global)
     if (global && (env->tlb_need_flush & TLB_NEED_GLOBAL_FLUSH)) {
         env->tlb_need_flush &= ~TLB_NEED_GLOBAL_FLUSH;
         env->tlb_need_flush &= ~TLB_NEED_LOCAL_FLUSH;
+        env->tlb_need_flush &= ~TLB_NEED_PAGE_FLUSH;
+        env->tlb_flush_npages = 0;
         tlb_flush_all_cpus_synced(cs);
+        ppc_mmu_slots_reset(env);
+#if defined(TARGET_PPC64)
+        if (env->tlb_need_flush & TLB_NEED_SLB_SWITCH) {
+            env->tlb_need_flush &= ~TLB_NEED_SLB_SWITCH;
+            ppc_hash64_slb_sync(env_archcpu(env));
+        }
+#endif
         return;
     }
 
     /* Then handle local ones */
     if (env->tlb_need_flush & TLB_NEED_LOCAL_FLUSH) {
         env->tlb_need_flush &= ~TLB_NEED_LOCAL_FLUSH;
+        env->tlb_need_flush &= ~TLB_NEED_PAGE_FLUSH;
+        env->tlb_flush_npages = 0;
         tlb_flush(cs);
+        ppc_mmu_slots_reset(env);
+#if defined(TARGET_PPC64)
+        if (env->mmu_model == POWERPC_MMU_64B) {
+            env->tlb_need_flush &= ~TLB_NEED_SLB_SWITCH;
+            ppc_hash64_slb_sets_flushed(env_archcpu(env));
+        }
+#endif
+        return;
     }
+
+    /*
+     * Otherwise only the pages tlbie named have to go, in every segment:
+     * tlbie ignores the segment number, and the page may also be mapped
+     * through another segment register, as Mac OS X's copyin window does,
+     * or in another set's TLB (see ppc_mmu_slot_sync).  Real-mode
+     * translations don't depend on the page table.
+     */
+    if (env->tlb_need_flush & TLB_NEED_PAGE_FLUSH) {
+        env->tlb_need_flush &= ~TLB_NEED_PAGE_FLUSH;
+        for (int i = 0; i < env->tlb_flush_npages; i++) {
+            for (uint32_t seg = 0; seg < 16; seg++) {
+                tlb_flush_page_by_mmuidx(cs, (seg << 28) |
+                                         (env->tlb_flush_pages[i] & 0x0fffffff),
+                                         0x3333);
+            }
+        }
+        env->tlb_flush_npages = 0;
+    }
+
+    if (env->tlb_need_flush & TLB_NEED_SR_SWITCH) {
+        env->tlb_need_flush &= ~TLB_NEED_SR_SWITCH;
+        ppc_mmu_slot_sync(env);
+    }
+
+#if defined(TARGET_PPC64)
+    if (env->tlb_need_flush & TLB_NEED_SLB_SWITCH) {
+        env->tlb_need_flush &= ~TLB_NEED_SLB_SWITCH;
+        ppc_hash64_slb_sync(env_archcpu(env));
+    }
+#endif
 }
 #endif /* !CONFIG_USER_ONLY */
 
