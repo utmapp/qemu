@@ -1,3 +1,10 @@
+/*
+ * Emulated ATI Radeon R100 (ati-vga,model=r100): RetroBoot 2.0.1
+ * (432a43d4ba8502a7afeaa5dd25ecf959c23aed1c) as imported by amcchord/ClassicMac
+ * (bcee0a7d400312d3f37fb82d5abf19452416f3bb, ati/), rebased by hand from
+ * QEMU 11.0.2 onto QEMU 10.0 (UTM).  GPL-2.0-or-later.  See
+ * ATI-R100-PROVENANCE.md in this directory.
+ */
 #include "qemu/osdep.h"
 #include "ati_int.h"
 

@@ -1,4 +1,11 @@
 /*
+ * Emulated ATI Radeon R100 (ati-vga,model=r100): RetroBoot 2.0.1
+ * (432a43d4ba8502a7afeaa5dd25ecf959c23aed1c) as imported by amcchord/ClassicMac
+ * (bcee0a7d400312d3f37fb82d5abf19452416f3bb, ati/), rebased by hand from
+ * QEMU 11.0.2 onto QEMU 10.0 (UTM).  GPL-2.0-or-later.  See
+ * ATI-R100-PROVENANCE.md in this directory.
+ */
+/*
  * ATI VGA register definitions
  *
  * based on:
@@ -168,6 +175,48 @@
 
 #define RBBM_STATUS                             0x0e40
 
+/* Radeon (R100) names used by the RetroBoot CP/3D emulation */
+#define CP_RB_BASE                              0x0700
+#define CP_RB_CNTL                              0x0704
+#define CP_RB_RPTR_ADDR                         0x070c
+#define CP_RB_RPTR                              0x0710
+#define CP_RB_WPTR                              0x0714
+#define CP_RB_WPTR_DELAY                        0x0718
+#define CP_RB_RPTR_WR                           0x071c
+#define CP_IB_BASE                              0x0738
+#define CP_IB_BUFSZ                             0x073c
+#define CP_CSQ_CNTL                             0x0740
+#define CP_CSQ_MODE                             0x0744
+#define SCRATCH_UMSK                            0x0770
+#define SCRATCH_ADDR                            0x0774
+#define CP_STAT                                 0x07c0
+#define CP_ME_CNTL                              0x07d0
+#define CP_ME_RAM_ADDR                          0x07d4
+#define CP_ME_RAM_RADDR                         0x07d8
+#define CP_ME_RAM_DATAH                         0x07dc
+#define CP_ME_RAM_DATAL                         0x07e0
+#define CP_CSQ_ADDR                             0x07f0
+#define CP_CSQ_DATA                             0x07f4
+#define CP_CSQ_STAT                             0x07f8
+#define CP_CSQ2_STAT                            0x07fc
+#define CP_CSQ_APER_PRIMARY                     0x1000
+#define CP_CSQ_APER_INDIRECT                    0x1300
+#define SCRATCH_REG0                            0x15e0
+#define SCRATCH_REG5                            0x15f4
+#define ATI_AIC_CNTL                            0x01d0
+#define ATI_AIC_PT_BASE                         0x01d8
+#define ATI_AIC_LO_ADDR                         0x01dc
+#define ATI_AIC_HI_ADDR                         0x01e0
+#define ISYNC_CNTL                              0x1724
+#define RB3D_DSTCACHE_CTLSTAT                   0x325c
+#define RB2D_DSTCACHE_CTLSTAT                   0x342c
+
+/* GEN_INT_CNTL / GEN_INT_STATUS (Radeon) */
+#define RADEON_GUI_IDLE_INT                     (1 << 19)
+#define RADEON_SW_INT_ENABLE                    (1 << 25)
+#define RADEON_SW_INT_TEST                      (1 << 25)
+#define RADEON_SW_INT_FIRE                      (1 << 26)
+
 /*
  * GUI Block Memory Mapped Registers
  * These registers are FIFOed.
@@ -290,6 +339,10 @@
 /* CONSTANTS */
 #define GUI_ACTIVE                              0x80000000
 #define ENGINE_IDLE                             0x0
+
+/* WAIT_UNTIL */
+#define WAIT_2D_IDLECLEAN                       (1 << 16)
+#define WAIT_3D_IDLECLEAN                       (1 << 17)
 
 #define PLL_WR_EN                               0x00000080
 
@@ -420,6 +473,7 @@
 #define GMC_AUX_CLIP_CLEAR                      0x20000000
 #define GMC_DST_CLR_CMP_FCN_CLEAR               0x10000000
 #define GMC_WRITE_MASK_SET                      0x40000000
+#define GMC_LD_BRUSH_Y_X                        0x80000000
 #define GMC_DP_CONVERSION_TEMP_6500             0x00000000
 
 /* DP_GUI_MASTER_CNTL ROP3 named constants */

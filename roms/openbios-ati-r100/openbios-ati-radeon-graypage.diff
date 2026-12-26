@@ -1,0 +1,12 @@
+--- a/drivers/pci.c	2026-12-02 15:37:31
++++ b/drivers/pci.c	2026-12-02 15:37:31
+@@ -1105,6 +1105,9 @@
+     set_int_property(ph, "ATY,MCLK", 183000);
+     set_int_property(ph, "ATY,SCLK", 183000);
+     set_int_property(ph, "VRAM,totalsize", 0x04000000);
++    /* the Mac OS ATI driver fills its gray page (cscGrayPage) with solid
++     * 50% gray when this is set, else with a 1-pixel black/white checker */
++    set_int_property(ph, "AAPL,gray-page", 1);
+     set_property(ph, "display-type", "CRT", 4);
+     set_property(ph, "character-set", "ISO8859-1", 10);
+ }

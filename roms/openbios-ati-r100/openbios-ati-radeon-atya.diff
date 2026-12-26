@@ -1,0 +1,39 @@
+diff --git a/drivers/pci.c b/drivers/pci.c
+index 13f1a2a..6d42e6d 100644
+--- a/drivers/pci.c
++++ b/drivers/pci.c
+@@ -30,6 +30,7 @@
+ #include "timer.h"
+ #include "pci.h"
+ #include "pci_database.h"
++#include "arch/common/fw_cfg.h"
+ #ifdef CONFIG_DRIVER_MACIO
+ #include "macio.h"
+ #endif
+@@ -1076,6 +1077,26 @@ static void ati_radeon_setup(const pci_config_t *config, phandle_t ph)
+     printk("ATI Radeon: boot mode %dx%dx%d, registers at %lx\n",
+            (int)w, (int)h, (int)bpp, (unsigned long)mmio);
+ 
++    /*
++     * Mac OS's ATI driver opens in the mode its "ATYA" property names, the
++     * preferred configuration it saves when a mode is chosen, and in its
++     * own default (1152x870 on most monitors) without it.  QEMU describes
++     * this boot mode in that format (fw_cfg etc/ati/ATYA), so the driver
++     * keeps the firmware's mode until Mac OS restores the user's, as Mac
++     * OS 9 does with QEMU's VGA driver.
++     */
++    {
++        uint32_t size;
++        char *atya = fw_cfg_read_file("etc/ati/ATYA", &size);
++
++        if (atya) {
++            if (size == 32) {
++                set_property(ph, "ATYA", atya, 32);
++            }
++            free(atya);
++        }
++    }
++
+     set_property(ph, "device_type", "display", 8);
+ 
+     /* retail Radeon Mac Edition ROM properties */
