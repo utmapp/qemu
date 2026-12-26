@@ -654,7 +654,8 @@ static inline bool tcg_op_buf_full(void)
 /* user-mode: mmap_lock must be held for tcg_malloc_internal. */
 QEMU_RET_ARG_NONNULL void *tcg_malloc_internal(TCGContext *s, int size);
 QEMU_ARG_NONNULL void tcg_pool_reset(TCGContext *s);
-QEMU_ARG_NONNULL TranslationBlock *tcg_tb_alloc(TCGContext *s);
+QEMU_ARG_NONNULL
+TranslationBlock *tcg_tb_alloc(TCGContext *s, size_t extra);
 
 void tcg_region_reset_all(void);
 

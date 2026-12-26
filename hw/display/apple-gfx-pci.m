@@ -15,10 +15,13 @@
 #include "qemu/osdep.h"
 #include "hw/pci/pci_device.h"
 #include "hw/pci/msi.h"
+#include "migration/vmstate.h"
 #include "apple-gfx.h"
 #include "trace.h"
 
 #import <ParavirtualizedGraphics/ParavirtualizedGraphics.h>
+#include <dlfcn.h>
+#include <Block.h>
 
 OBJECT_DECLARE_SIMPLE_TYPE(AppleGFXPCIState, APPLE_GFX_PCI)
 
@@ -32,7 +35,24 @@ static const char *apple_gfx_pci_option_rom_path = NULL;
 
 static void apple_gfx_init_option_rom_path(void)
 {
-    NSURL *option_rom_url = PGCopyOptionROMURL();
+    const char *donor = getenv("PVG_OOP_DONOR");
+    if (donor && *donor) {
+        g_autofree char *directory = g_path_get_dirname(donor);
+        apple_gfx_pci_option_rom_path = g_build_filename(directory, "Resources",
+                                                       "AppleParavirtEFI.rom", NULL);
+        return;
+    }
+    NSURL *(*copy_rom)(void) = dlsym(RTLD_DEFAULT, "PGCopyOptionROMURL");
+    if (!copy_rom) {
+        void *handle = apple_gfx_donor_handle();
+        if (handle) {
+            copy_rom = dlsym(handle, "PGCopyOptionROMURL");
+        }
+    }
+    if (!copy_rom) {
+        return;
+    }
+    NSURL *option_rom_url = copy_rom();
     const char *option_rom_path = option_rom_url.fileSystemRepresentation;
     apple_gfx_pci_option_rom_path = g_strdup(option_rom_path);
     [option_rom_url release];
@@ -98,10 +118,18 @@ static void apple_gfx_pci_realize(PCIDevice *dev, Error **errp)
     }
 
     @autoreleasepool {
-        PGDeviceDescriptor *desc = [PGDeviceDescriptor new];
-        desc.raiseInterrupt = ^(uint32_t vector) {
+        void (^irq_block)(uint32_t) = ^(uint32_t vector) {
             apple_gfx_pci_interrupt(dev, vector);
         };
+        s->common.raise_interrupt = Block_copy(irq_block);
+        if (!getenv("PVG_OOP_HELPER")) {
+            apple_gfx_donor_handle();
+        }
+        Class desc_cls = NSClassFromString(@"PGDeviceDescriptor");
+        PGDeviceDescriptor *desc = desc_cls ? [desc_cls new] : nil;
+        if (desc) {
+            desc.raiseInterrupt = irq_block;
+        }
 
         apple_gfx_common_realize(&s->common, DEVICE(dev), desc, errp);
         [desc release];
@@ -112,13 +140,42 @@ static void apple_gfx_pci_realize(PCIDevice *dev, Error **errp)
 static void apple_gfx_pci_reset(Object *obj, ResetType type)
 {
     AppleGFXPCIState *s = APPLE_GFX_PCI(obj);
-    [s->common.pgdev reset];
+    apple_gfx_reset(&s->common);
 }
 
 static const Property apple_gfx_pci_properties[] = {
     DEFINE_PROP_ARRAY("display-modes", AppleGFXPCIState,
                       common.num_display_modes, common.display_modes,
                       qdev_prop_apple_gfx_display_mode, AppleGFXDisplayMode),
+};
+
+static int apple_gfx_pci_pre_save(void *opaque)
+{
+    AppleGFXPCIState *s = opaque;
+    return apple_gfx_pre_save(&s->common);
+}
+
+static int apple_gfx_pci_post_load(void *opaque, int version_id)
+{
+    AppleGFXPCIState *s = opaque;
+    return apple_gfx_post_load(&s->common);
+}
+
+static const VMStateDescription vmstate_apple_gfx_pci = {
+    .name = "apple-gfx-pci",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save = apple_gfx_pci_pre_save,
+    .post_load = apple_gfx_pci_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_PCI_DEVICE(parent_obj, AppleGFXPCIState),
+        VMSTATE_UINT32(common.saved_frame_width, AppleGFXPCIState),
+        VMSTATE_UINT32(common.saved_frame_height, AppleGFXPCIState),
+        VMSTATE_UINT32(common.saved_state_len, AppleGFXPCIState),
+        VMSTATE_VBUFFER_ALLOC_UINT32(common.saved_state, AppleGFXPCIState,
+                                     0, NULL, common.saved_state_len),
+        VMSTATE_END_OF_LIST()
+    }
 };
 
 static void apple_gfx_pci_class_init(ObjectClass *klass, const void *data)
@@ -128,13 +185,17 @@ static void apple_gfx_pci_class_init(ObjectClass *klass, const void *data)
     ResettableClass *rc = RESETTABLE_CLASS(klass);
 
     rc->phases.hold = apple_gfx_pci_reset;
+    dc->vmsd = &vmstate_apple_gfx_pci;
     dc->desc = "macOS Paravirtualized Graphics PCI Display Controller";
     dc->hotpluggable = false;
     set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
 
     pci->vendor_id = PG_PCI_VENDOR_ID;
     pci->device_id = PG_PCI_DEVICE_ID;
-    pci->class_id = PCI_CLASS_DISPLAY_OTHER;
+    /* Advertise PCI_CLASS_DISPLAY_VGA (0x0300 -> class-code 0x00030000) so
+     * Safari 14's ANGLE GetSystemInfo_mac() discovers the GPU and enables WebGL
+     * on macOS Mojave (and matches physical Mac display controllers). */
+    pci->class_id = PCI_CLASS_DISPLAY_VGA;
     pci->realize = apple_gfx_pci_realize;
 
     device_class_set_props(dc, apple_gfx_pci_properties);

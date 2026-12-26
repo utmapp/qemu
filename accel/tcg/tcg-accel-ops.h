@@ -19,5 +19,7 @@ int tcg_cpu_exec(CPUState *cpu);
 void tcg_handle_interrupt(CPUState *cpu, int mask);
 void tcg_cpu_init_cflags(CPUState *cpu, bool parallel);
 void tcg_kick_vcpu_thread(CPUState *cpu);
+/* Local Apple-silicon experiment; call only after OS TSO enable succeeds. */
+void tcg_host_tso_enabled(void);
 
 #endif /* TCG_ACCEL_OPS_H */

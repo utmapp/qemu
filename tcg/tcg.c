@@ -1838,7 +1838,7 @@ void tcg_init(size_t tb_size, int splitwx, unsigned max_threads)
  * Allocate TBs right before their corresponding translated code, making
  * sure that TBs and code are on different cache lines.
  */
-TranslationBlock *tcg_tb_alloc(TCGContext *s)
+TranslationBlock *tcg_tb_alloc(TCGContext *s, size_t extra)
 {
     uintptr_t align = qemu_icache_linesize;
     TranslationBlock *tb;
@@ -1852,7 +1852,7 @@ TranslationBlock *tcg_tb_alloc(TCGContext *s)
          * See tcg_region_thread_initial_alloc.
          */
         if (tb) {
-            next = (void *)ROUND_UP((uintptr_t)(tb + 1), align);
+            next = (void *)ROUND_UP((uintptr_t)(tb + 1) + extra, align);
             if (next <= s->code_gen_highwater) {
                 qatomic_set(&s->code_gen_ptr, next);
                 return tb;

@@ -896,6 +896,11 @@ static void rtc_realizefn(DeviceState *dev, Error **errp)
     ISADevice *isadev = ISA_DEVICE(dev);
     MC146818RtcState *s = MC146818_RTC(dev);
 
+    if (s->acpi_io_ports < 2 || s->acpi_io_ports > 8) {
+        error_setg(errp, "acpi-io-ports must be between 2 and 8");
+        return;
+    }
+
     s->cmos_data[RTC_REG_A] = 0x26;
     s->cmos_data[RTC_REG_B] = 0x02;
     s->cmos_data[RTC_REG_C] = 0x00;
@@ -982,6 +987,7 @@ static const Property mc146818rtc_properties[] = {
     DEFINE_PROP_UINT8("irq", MC146818RtcState, isairq, RTC_ISA_IRQ),
     DEFINE_PROP_LOSTTICKPOLICY("lost_tick_policy", MC146818RtcState,
                                lost_tick_policy, LOST_TICK_POLICY_DISCARD),
+    DEFINE_PROP_UINT8("acpi-io-ports", MC146818RtcState, acpi_io_ports, 8),
 };
 
 static void rtc_reset_enter(Object *obj, ResetType type)
@@ -1021,10 +1027,14 @@ static void rtc_build_aml(AcpiDevAmlIf *adev, Aml *scope)
     /*
      * Reserving 8 io ports here, following what physical hardware
      * does, even though qemu only responds to the first two ports.
+     * With acpi-io-ports=2 (VirtualIntelMac), advertise only the implemented
+     * index/data pair: AppleRTC treats a larger range as a second CMOS bank;
+     * reading its unimplemented ports fabricates an all-ones sleep-failure
+     * record on Snow Leopard.
      */
     crs = aml_resource_template();
     aml_append(crs, aml_io(AML_DECODE16, s->io_base, s->io_base,
-                           0x01, 0x08));
+                           0x01, s->acpi_io_ports));
     aml_append(crs, aml_irq_no_flags(s->isairq));
 
     dev = aml_device("RTC");

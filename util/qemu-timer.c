@@ -40,6 +40,10 @@
 #include <poll.h>
 #endif
 
+#ifdef __APPLE__
+#include <sys/select.h>
+#endif
+
 #ifdef CONFIG_PRCTL_PR_SET_TIMERSLACK
 #include <sys/prctl.h>
 #endif
@@ -321,6 +325,10 @@ int qemu_timeout_ns_to_ms(int64_t ns)
 }
 
 
+/* Set by the Hybrid Hypervisor engine (hvdbt): macOS main-loop waits then use
+ * pselect() for nanosecond timeouts. Default off. */
+bool qemu_poll_ns_precise;
+
 /* qemu implementation of g_poll which uses a nanosecond timeout but is
  * otherwise identical to g_poll
  */
@@ -341,6 +349,105 @@ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
         ts.tv_sec = tvsec;
         ts.tv_nsec = timeout % 1000000000LL;
         return ppoll((struct pollfd *)fds, nfds, &ts, NULL);
+    }
+#elif defined(__APPLE__)
+    /*
+     * macOS has no ppoll, but pselect() provides nanosecond timeout resolution
+     * while continuously watching all file descriptors (no blind nanosleep
+     * window that delays QMP input, PVG MSI interrupts, or AIO wakeups).
+     * Fall back to g_poll when any fd >= FD_SETSIZE or events == 0.
+     */
+    if (!qemu_poll_ns_precise) {
+        /* Off unless the Hybrid Hypervisor engine asks for it: other guests
+         * (PowerPC, Screamer pacing) keep the plain g_poll path. */
+        return g_poll(fds, nfds, qemu_timeout_ns_to_ms(timeout));
+    }
+    if (timeout < 0) {
+        return g_poll(fds, nfds, -1);
+    }
+    if (nfds == 0) {
+        if (timeout > 0) {
+            int64_t tvsec = timeout / 1000000000LL;
+            if (tvsec > (int64_t)INT32_MAX) {
+                tvsec = INT32_MAX;
+            }
+            struct timespec ts = { .tv_sec = tvsec, .tv_nsec = timeout % 1000000000LL };
+            nanosleep(&ts, NULL);
+        }
+        return 0;
+    }
+    {
+        fd_set rfds, wfds, efds;
+        int maxfd = -1;
+        bool can_pselect = true;
+        FD_ZERO(&rfds);
+        FD_ZERO(&wfds);
+        FD_ZERO(&efds);
+        for (guint i = 0; i < nfds; i++) {
+            fds[i].revents = 0;
+            int fd = fds[i].fd;
+            if (fd < 0) {
+                continue;
+            }
+            if (fd >= FD_SETSIZE || fds[i].events == 0) {
+                can_pselect = false;
+                break;
+            }
+            if (fds[i].events & G_IO_IN) {
+                FD_SET(fd, &rfds);
+            }
+            if (fds[i].events & G_IO_OUT) {
+                FD_SET(fd, &wfds);
+            }
+            if (fds[i].events & G_IO_PRI) {
+                FD_SET(fd, &efds);
+            }
+            if (fd > maxfd) {
+                maxfd = fd;
+            }
+        }
+        if (can_pselect) {
+            int64_t tvsec = timeout / 1000000000LL;
+            if (tvsec > (int64_t)INT32_MAX) {
+                tvsec = INT32_MAX;
+            }
+            struct timespec ts = { .tv_sec = tvsec, .tv_nsec = timeout % 1000000000LL };
+            int ret = pselect(maxfd + 1, &rfds, &wfds, &efds, &ts, NULL);
+            if (ret > 0) {
+                int ready = 0;
+                for (guint i = 0; i < nfds; i++) {
+                    int fd = fds[i].fd;
+                    if (fd < 0) {
+                        continue;
+                    }
+                    gushort revents = 0;
+                    if ((fds[i].events & G_IO_IN) && FD_ISSET(fd, &rfds)) {
+                        revents |= G_IO_IN;
+                    }
+                    if ((fds[i].events & G_IO_OUT) && FD_ISSET(fd, &wfds)) {
+                        revents |= G_IO_OUT;
+                    }
+                    if ((fds[i].events & G_IO_PRI) && FD_ISSET(fd, &efds)) {
+                        revents |= G_IO_PRI;
+                    }
+                    if (revents) {
+                        fds[i].revents = revents;
+                        ready++;
+                    }
+                }
+                return ready;
+            }
+            if (ret == 0 || errno != EBADF) {
+                return ret;
+            }
+        }
+        int64_t ms = timeout / SCALE_MS, rest = timeout % SCALE_MS;
+        int ret = g_poll(fds, nfds, ms > INT32_MAX ? INT32_MAX : (gint)ms);
+        if (ret == 0 && rest > 0 && ms <= INT32_MAX) {
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = rest };
+            nanosleep(&ts, NULL);
+        }
+        return ret;
     }
 #else
     return g_poll(fds, nfds, qemu_timeout_ns_to_ms(timeout));
