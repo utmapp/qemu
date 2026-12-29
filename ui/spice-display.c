@@ -16,6 +16,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
 #include "ui/qemu-spice.h"
 #include "qemu/error-report.h"
 #include "qemu/timer.h"
@@ -140,6 +141,47 @@ void qemu_spice_wakeup(SimpleSpiceDisplay *ssd)
     spice_qxl_wakeup(&ssd->qxl);
 }
 
+/*
+ * The copy to the mirror and from there to the update, for a surface with
+ * big-endian pixels.  pixman has no fast path for the byte swap and takes
+ * each pixel through its generic code, in the main loop with the BQL held.
+ */
+static bool qemu_spice_update_bswap32(SimpleSpiceDisplay *ssd,
+                                      const QXLRect *rect, uint32_t *dest)
+{
+    int bw = rect->right - rect->left;
+    int src_stride, mirror_stride;
+    const uint8_t *src;
+    uint8_t *mirror;
+
+    if (pixman_image_get_format(ssd->surface) != PIXMAN_BE_x8r8g8b8 ||
+        pixman_image_get_format(ssd->mirror) != PIXMAN_BE_x8r8g8b8 ||
+        PIXMAN_BE_x8r8g8b8 == PIXMAN_LE_x8r8g8b8) {
+        return false;
+    }
+
+    src_stride = pixman_image_get_stride(ssd->surface);
+    mirror_stride = pixman_image_get_stride(ssd->mirror);
+    src = (const uint8_t *)pixman_image_get_data(ssd->surface) +
+          rect->top * src_stride + rect->left * 4;
+    mirror = (uint8_t *)pixman_image_get_data(ssd->mirror) +
+             rect->top * mirror_stride + rect->left * 4;
+
+    for (int y = rect->top; y < rect->bottom; y++) {
+        const uint32_t *line = (const uint32_t *)mirror;
+
+        memcpy(mirror, src, bw * 4);
+        for (int x = 0; x < bw; x++) {
+            /* the unused byte is cleared, as pixman does */
+            dest[x] = cpu_to_le32(be32_to_cpu(line[x]) & 0x00ffffff);
+        }
+        src += src_stride;
+        mirror += mirror_stride;
+        dest += bw;
+    }
+    return true;
+}
+
 static void qemu_spice_create_one_update(SimpleSpiceDisplay *ssd,
                                          QXLRect *rect)
 {
@@ -192,15 +234,17 @@ static void qemu_spice_create_one_update(SimpleSpiceDisplay *ssd,
     image->bitmap.palette = 0;
     image->bitmap.format = SPICE_BITMAP_FMT_32BIT;
 
-    dest = pixman_image_create_bits(PIXMAN_LE_x8r8g8b8, bw, bh,
-                                    (void *)update->bitmap, bw * 4);
-    pixman_image_composite(PIXMAN_OP_SRC, ssd->surface, NULL, ssd->mirror,
-                           rect->left, rect->top, 0, 0,
-                           rect->left, rect->top, bw, bh);
-    pixman_image_composite(PIXMAN_OP_SRC, ssd->mirror, NULL, dest,
-                           rect->left, rect->top, 0, 0,
-                           0, 0, bw, bh);
-    pixman_image_unref(dest);
+    if (!qemu_spice_update_bswap32(ssd, rect, (uint32_t *)update->bitmap)) {
+        dest = pixman_image_create_bits(PIXMAN_LE_x8r8g8b8, bw, bh,
+                                        (void *)update->bitmap, bw * 4);
+        pixman_image_composite(PIXMAN_OP_SRC, ssd->surface, NULL, ssd->mirror,
+                               rect->left, rect->top, 0, 0,
+                               rect->left, rect->top, bw, bh);
+        pixman_image_composite(PIXMAN_OP_SRC, ssd->mirror, NULL, dest,
+                               rect->left, rect->top, 0, 0,
+                               0, 0, bw, bh);
+        pixman_image_unref(dest);
+    }
 
     cmd->type = QXL_CMD_DRAW;
     cmd->data = (uintptr_t)drawable;
